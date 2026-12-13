@@ -143,6 +143,15 @@ struct Journal {
 struct Progress {
     claim_id: String,
     step: String,
+    sample: Option<Sample>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Sample {
+    index: u8,
+    probe: u32,
+    log: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -168,6 +177,8 @@ fn read(
 ) -> Result<Value> {
     let rows=tx.query("SELECT task_id,agent,project,revision,state,step,cleanup,
         extract(epoch from created_at)::bigint AS created,extract(epoch from updated_at)::bigint AS updated,
+        CASE WHEN $4::text IS NOT NULL AND state='running' AND deadline>now()
+             AND expires_at>now() THEN live_log END AS sample,
         had_report AND finished_at <= now()-interval '7 days' AS expired,
         CASE WHEN $4::text IS NOT NULL AND finished_at > now()-interval '7 days' THEN report::text END AS result
         FROM tasks WHERE owner_id=$1 AND ($2::text IS NULL OR agent=$2)
@@ -185,6 +196,9 @@ fn read(
     }
     let row = rows.first().ok_or(Error::Unknown)?;
     let mut details = summary(row);
+    if let Some(log) = row.get::<_, Option<String>>("sample") {
+        details["live_log"] = json!(log);
+    }
     details["report"] = row
         .get::<_, Option<String>>("result")
         .map(|r| serde_json::from_str(&r))
@@ -282,13 +296,55 @@ fn claim(tx: &mut Transaction<'_>, g: &Grant, input: Claim) -> Result<Value> {
     )
 }
 
+fn record_progress(
+    tx: &mut Transaction<'_>,
+    g: &Grant,
+    task: &str,
+    row: &Row,
+    p: Progress,
+) -> Result<bool> {
+    if !row.get::<_, bool>("in_time") {
+        return Err(Error::Denied);
+    }
+    // An accepted claim can finish after grant expiry. Continue recording
+    // step transitions, but withhold output after either grant expires.
+    let allow_log = row.get::<_, bool>("active") && g.active();
+    let previous: Option<i64> = row.get("live_seq");
+    let (seq, log, new_step) = match p.sample {
+        Some(sample) => {
+            if g.plan.steps.get(usize::from(sample.index)) != Some(&p.step)
+                || sample.log.chars().count() > 1024
+                || sample.log.contains('\0')
+            {
+                return Err(Error::Invalid);
+            }
+            // Order by script position, then by probe within that script.
+            let idx = i64::from(sample.index);
+            let seq = (idx << 32) | i64::from(sample.probe);
+            if previous.is_some_and(|prior| seq <= prior) {
+                return Err(Error::Conflict);
+            }
+            (
+                Some(seq),
+                (allow_log && !sample.log.is_empty()).then_some(sample.log),
+                previous.is_none_or(|prior| prior >> 32 != idx),
+            )
+        }
+        None if previous.is_none() => (None, None, true), // older worker
+        None => return Err(Error::Conflict),
+    };
+    tx.execute("UPDATE tasks SET step=$2,live_seq=$3,live_log=$4,updated_at=clock_timestamp() WHERE task_id=$1",
+    &[&task, &p.step,&seq,&log])?;
+    Ok(new_step)
+}
+
 fn worker(tx: &mut Transaction<'_>, g: &Grant, task: &str, op: &str, body: Value) -> Result<Value> {
     let claim = body["claim_id"]
         .as_str()
         .filter(|s| id(s))
         .ok_or(Error::Invalid)?
         .to_owned();
-    let row=tx.query_opt("SELECT state,run_key,delete_key,result_hash,expires_at>now() AND deadline>now() AS active FROM tasks
+    let row=tx.query_opt("SELECT state,run_key,delete_key,result_hash,live_seq,deadline>now() AS in_time,expires_at>now() AND deadline>now() AS active FROM tasks
         WHERE task_id=$1 AND claim_id=$2::text::uuid AND runner=$3 AND owner_id=$4 AND agent=$5 AND plan_sha256=$6 FOR UPDATE",
         &[&task,&claim,&g.plan.runner,&g.owner,&g.agent,&g.plan.plan_sha256])?.ok_or(Error::Unknown)?;
     let state: String = row.get("state");
@@ -373,10 +429,10 @@ fn worker(tx: &mut Transaction<'_>, g: &Grant, task: &str, op: &str, body: Value
                 if p.claim_id != claim || run.is_none() || !g.plan.steps.contains(&p.step) {
                     return Err(Error::Invalid);
                 }
-                tx.execute(
-                    "UPDATE tasks SET step=$2,updated_at=clock_timestamp() WHERE task_id=$1",
-                    &[&task, &p.step],
-                )?;
+                let new_step = record_progress(tx, g, task, &row, p)?;
+                if !new_step {
+                    return Ok(json!({"ok":true}));
+                }
             }
             _ => return Err(Error::Invalid),
         }

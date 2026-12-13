@@ -68,6 +68,45 @@ pub(crate) fn test_task_history(writer: &Writer) {
         json!({"claim_id":token,"step":"test.sh"}),
     )
     .unwrap();
+    let progress = |index, probe, log: &str| {
+        call(
+            worker,
+            "POST",
+            &[&task, "progress"],
+            None,
+            json!({"claim_id":token,"step":"test.sh","sample":{"index":index,"probe":probe,"log":log}}),
+        )
+    };
+    assert_eq!(progress(0, 1, &"x".repeat(1025)), Err(Error::Invalid));
+    assert_eq!(progress(1, 1, "wrong step"), Err(Error::Invalid));
+    assert_eq!(progress(0, 1, "a\0b"), Err(Error::Invalid));
+    assert_eq!(progress(0, 1, &"✓".repeat(1024)).unwrap()["ok"], true);
+    let first = call(member, "GET", &[&task], None, json!({})).unwrap();
+    assert_eq!(first["live_log"], "✓".repeat(1024));
+    assert_eq!(progress(0, 3, "new").unwrap()["ok"], true);
+    assert_eq!(progress(0, 2, "late"), Err(Error::Conflict));
+    let latest = call(agent, "GET", &[&task], None, json!({})).unwrap();
+    assert_eq!(latest["live_log"], "new");
+    assert_eq!(latest["events"], first["events"]);
+    assert!(
+        call(member, "GET", &[], None, json!({})).unwrap()["tasks"][0]
+            .get("live_log")
+            .is_none()
+    );
+    assert_eq!(
+        call(Access::Member("bob"), "GET", &[&task], None, json!({})),
+        Err(Error::Unknown)
+    );
+    assert_eq!(
+        call(
+            worker,
+            "POST",
+            &[&task, "progress"],
+            None,
+            json!({"claim_id":"1".repeat(32),"step":"test.sh"})
+        ),
+        Err(Error::Unknown)
+    );
     let report = json!({"task_id":task,"revision":g.plan.revision,"sha256":g.plan.sha256,"plan_sha256":g.plan.plan_sha256,
         "cell_id":cid,"generation":1,"steps":[{"script":"test.sh","log":"done","exit_code":0}],
         "artifacts":[{"name":"report.txt","size":2,"text":"ok","sha256":hash(b"ok")}],"missing":[],
@@ -96,6 +135,20 @@ pub(crate) fn test_task_history(writer: &Writer) {
         Err(Error::Conflict)
     );
     let saved = call(member, "GET", &[&task], None, json!({})).unwrap();
+    assert!(saved.get("live_log").is_none());
+    assert_eq!(progress(0, 4, "late"), Err(Error::Conflict));
+    assert!(
+        writer
+            .0
+            .lock()
+            .unwrap()
+            .query_one(
+                "SELECT live_log IS NULL AND live_seq IS NULL FROM tasks WHERE task_id=$1",
+                &[&task]
+            )
+            .unwrap()
+            .get::<_, bool>(0)
+    );
     assert_eq!(saved["report_expired"], false);
     assert_eq!(saved["events"][0]["state"], "queued");
     assert_eq!(
@@ -134,7 +187,42 @@ pub(crate) fn test_task_history(writer: &Writer) {
                 "cancelled"
             );
         } else {
-            call(worker, "POST", &["claim"], None, payload.clone()).unwrap();
+            let claimed = call(worker, "POST", &["claim"], None, payload.clone()).unwrap();
+            let token = &claimed["task"]["claim_id"];
+            call(
+                worker,
+                "POST",
+                &[&id, "journal"],
+                None,
+                json!({"claim_id":token,"run":"ab".repeat(16),"delete":"cd".repeat(16)}),
+            )
+            .unwrap();
+            writer
+                .0
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE tasks SET expires_at=now()-interval '1 second' WHERE task_id=$1",
+                    &[&id],
+                )
+                .unwrap();
+            let sample = json!({"claim_id":token,"step":"test.sh","sample":{"index":0,"probe":1,"log":"expired"}});
+            call(worker, "POST", &[&id, "progress"], None, sample.clone()).unwrap();
+            let after = call(member, "GET", &[&id], None, json!({})).unwrap();
+            assert_eq!(after["step"], "test.sh");
+            assert!(after.get("live_log").is_none());
+            assert!(
+                writer
+                    .0
+                    .lock()
+                    .unwrap()
+                    .query_one(
+                        "SELECT live_log IS NULL FROM tasks WHERE task_id=$1",
+                        &[&id]
+                    )
+                    .unwrap()
+                    .get::<_, bool>(0)
+            );
             writer
                 .0
                 .lock()
@@ -144,6 +232,10 @@ pub(crate) fn test_task_history(writer: &Writer) {
                     &[&id],
                 )
                 .unwrap();
+            assert_eq!(
+                call(worker, "POST", &[&id, "progress"], None, sample),
+                Err(Error::Denied)
+            );
             writer.maintain_tasks().unwrap();
             assert_eq!(
                 call(worker, "POST", &["claim"], None, payload.clone()).unwrap()["task"],

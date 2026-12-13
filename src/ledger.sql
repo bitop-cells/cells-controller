@@ -72,6 +72,19 @@ CREATE TABLE IF NOT EXISTS tasks (
     finished_at timestamptz,
     result_hash text
 );
+-- One replaceable sample per active claim. Never copy output into events.
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS live_log text
+    CHECK (char_length(live_log) <= 1024);
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS live_seq bigint;
+-- Keep deletion independent of application version, including on rollback.
+CREATE OR REPLACE FUNCTION cells_clear_sample() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.live_log := NULL;
+    NEW.live_seq := NULL;
+    RETURN NEW;
+END $$;
+CREATE OR REPLACE TRIGGER clear_task_sample BEFORE UPDATE OF state ON tasks
+    FOR EACH ROW WHEN (NEW.state <> 'running') EXECUTE FUNCTION cells_clear_sample();
 CREATE INDEX IF NOT EXISTS tasks_owner_recent ON tasks(owner_id,created_at DESC,task_id DESC);
 CREATE INDEX IF NOT EXISTS tasks_agent_recent ON tasks(owner_id,agent,plan_sha256,created_at DESC,task_id DESC);
 CREATE INDEX IF NOT EXISTS tasks_worker_active ON tasks(runner,created_at) WHERE state IN ('queued','running');

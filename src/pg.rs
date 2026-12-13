@@ -442,7 +442,15 @@ mod tests {
         let data = dir.join("data");
         assert!(
             Command::new("initdb")
-                .args(["-A", "trust", "-U", "cells", "--no-locale", "-D"])
+                .args([
+                    "-A",
+                    "trust",
+                    "-U",
+                    "cells",
+                    "--no-locale",
+                    "--encoding=UTF8",
+                    "-D"
+                ])
                 .arg(&data)
                 .output()
                 .unwrap()
