@@ -1,5 +1,18 @@
 # cells-controller
 
+## Live fleet library
+
+`fleet::Controller` runs inside the operator CLI today, not as an HTTP service.
+It serializes placement with a local file lock and stores name, host and ID in
+SQLite before/after dispatch. Scheduling prefers free CPU, then RAM, then disk.
+The host independently charges guest RAM plus overhead and verifies each start.
+Do not share the SQLite file over a network or run independent controllers for
+one fleet. Hosts are authoritative for live inventory and deadlines. A failed
+transport is never automatically retried on a second host. Refresh inventory
+before manually retrying; there is no distributed exactly-once protocol yet.
+
+## Offline simulator
+
 Stage 1 is a local, single-user simulation library backed by SQLite. It has
 no HTTP listener, credentials, background workers, or access to live hosts.
 Check out [cells-core](https://github.com/bitop-cells/cells-core) alongside it

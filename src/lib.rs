@@ -1,4 +1,5 @@
-//! Local, single-tenant simulator. No real host or runtime access.
+//! Fleet placement and a separate, offline single-tenant lease simulator.
+pub mod fleet;
 use cells_core::{Cell, CellSpec, Host, Isolation, Resources, State, plan, validate_hosts};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::{path::Path, time::Duration};
