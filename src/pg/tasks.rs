@@ -1,0 +1,553 @@
+//! Durable tasks are controller-owned. Workers never supply an owner or agent.
+//! The writer mutex only covers local database work, never guest execution.
+use super::{Writer, cell_id, id};
+use cells_core::{compute::label, preview::Preview};
+use postgres::{Row, Transaction};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Grant {
+    pub owner: String,
+    pub agent: String,
+    pub expires_at: i64,
+    pub plan: Plan,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Plan {
+    pub project: String,
+    revision: String,
+    sha256: String,
+    pub runner: String,
+    steps: Vec<String>,
+    artifacts: Vec<String>,
+    plan_sha256: String,
+}
+fn hash(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|x| format!("{x:02x}"))
+        .collect()
+}
+fn hex(s: &str, n: usize) -> bool {
+    s.len() == n
+        && s.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+impl Grant {
+    pub fn active(&self) -> bool {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .is_ok_and(|t| (t.as_secs() as i64) < self.expires_at)
+    }
+    pub fn valid(&self) -> bool {
+        let p = &self.plan;
+        let safe = |s: &String| {
+            (1..=128).contains(&s.len())
+                && s.as_bytes()[0].is_ascii_alphanumeric()
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        };
+        // Same field order as the approved launcher's Manifest.
+        #[derive(Serialize)]
+        struct Manifest<'a> {
+            revision: &'a str,
+            sha256: &'a str,
+            runner: &'a str,
+            steps: &'a [String],
+            artifacts: &'a [String],
+        }
+        let manifest = Manifest {
+            revision: &p.revision,
+            sha256: &p.sha256,
+            runner: &p.runner,
+            steps: &p.steps,
+            artifacts: &p.artifacts,
+        };
+        label(&self.owner)
+            && label(&self.agent)
+            && label(&p.runner)
+            && safe(&p.project)
+            && (hex(&p.revision, 40) || hex(&p.revision, 64))
+            && hex(&p.sha256, 64)
+            && (1..=8).contains(&p.steps.len())
+            && p.steps
+                .iter()
+                .all(|s| safe(s) && s.ends_with(".sh") && s.len() <= 100)
+            && (1..=4).contains(&p.artifacts.len())
+            && p.artifacts
+                .iter()
+                .all(|s| safe(s) && s != "project" && s != "source.tar.gz")
+            && p.artifacts
+                .iter()
+                .map(|s| s.to_ascii_lowercase())
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                == p.artifacts.len()
+            && self.expires_at > 0
+            && self.expires_at < 253402300800
+            && hash(&serde_json::to_vec(&manifest).expect("manifest")) == p.plan_sha256
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Access<'a> {
+    Member(&'a str),
+    Agent(&'a Grant),
+    Worker(&'a Grant),
+}
+#[derive(Debug, PartialEq)]
+pub enum Error {
+    Invalid,
+    Denied,
+    Unknown,
+    Conflict,
+    Full,
+    Unavailable,
+}
+impl From<postgres::Error> for Error {
+    fn from(_: postgres::Error) -> Self {
+        Self::Unavailable
+    }
+}
+type Result<T> = std::result::Result<T, Error>;
+fn parse<T: serde::de::DeserializeOwned>(body: Value) -> Result<T> {
+    serde_json::from_value(body).map_err(|_| Error::Invalid)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Submit {
+    task_id: String,
+    plan_sha256: String,
+    resources: Preview,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Claim {
+    plan_sha256: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Journal {
+    claim_id: String,
+    run: String,
+    delete: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Progress {
+    claim_id: String,
+    step: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Finish {
+    claim_id: String,
+    report: Value,
+}
+
+fn summary(row: &Row) -> Value {
+    json!({"task_id":row.get::<_,String>("task_id"),"agent":row.get::<_,String>("agent"),
+        "project":row.get::<_,String>("project"),"revision":row.get::<_,String>("revision"),
+        "state":row.get::<_,String>("state"),"step":row.get::<_,Option<String>>("step"),
+        "cleanup":row.get::<_,String>("cleanup"),"created_at":row.get::<_,i64>("created"),
+        "updated_at":row.get::<_,i64>("updated")})
+}
+fn read(
+    tx: &mut Transaction<'_>,
+    owner: &str,
+    agent: Option<&str>,
+    plan: Option<&str>,
+    task: Option<&str>,
+    before: Option<&str>,
+) -> Result<Value> {
+    let rows=tx.query("SELECT task_id,agent,project,revision,state,step,cleanup,
+        extract(epoch from created_at)::bigint AS created,extract(epoch from updated_at)::bigint AS updated,
+        had_report AND finished_at <= now()-interval '7 days' AS expired,
+        CASE WHEN $4::text IS NOT NULL AND finished_at > now()-interval '7 days' THEN report::text END AS result
+        FROM tasks WHERE owner_id=$1 AND ($2::text IS NULL OR agent=$2)
+        AND ($3::text IS NULL OR plan_sha256=$3) AND ($4::text IS NULL OR task_id=$4)
+        AND ($5::text IS NULL OR (created_at, task_id) < (SELECT created_at,task_id FROM tasks
+            WHERE task_id=$5 AND owner_id=$1 AND ($2::text IS NULL OR agent=$2)
+            AND ($3::text IS NULL OR plan_sha256=$3)))
+        ORDER BY created_at DESC,task_id DESC LIMIT 101",&[&owner,&agent,&plan,&task,&before])?;
+    if task.is_none() {
+        let mut page = json!({"tasks":rows.iter().take(100).map(summary).collect::<Vec<_>>()});
+        if rows.len() > 100 {
+            page["next_before"] = json!(rows[99].get::<_, String>("task_id"));
+        }
+        return Ok(page);
+    }
+    let row = rows.first().ok_or(Error::Unknown)?;
+    let mut details = summary(row);
+    details["report"] = row
+        .get::<_, Option<String>>("result")
+        .map(|r| serde_json::from_str(&r))
+        .transpose()
+        .map_err(|_| Error::Unavailable)?
+        .unwrap_or(Value::Null);
+    details["report_expired"] = json!(row.get::<_, bool>("expired"));
+    // The task id is globally unique and the row above was owner-scoped.
+    let events = tx.query(
+        "SELECT state,step,cleanup,extract(epoch from recorded_at)::bigint
+        FROM task_events WHERE task_id=$1 ORDER BY seq DESC LIMIT 32",
+        &[&task],
+    )?;
+    details["events"] = Value::Array(
+        events
+            .iter()
+            .rev()
+            .map(|event| {
+                json!({
+                    "state":event.get::<_,String>(0), "step":event.get::<_,Option<String>>(1),
+                    "cleanup":event.get::<_,String>(2), "at":event.get::<_,i64>(3)
+                })
+            })
+            .collect(),
+    );
+    Ok(details)
+}
+fn event(tx: &mut Transaction<'_>, task: &str, actor: &str) -> Result<()> {
+    tx.execute(
+        "INSERT INTO task_events(task_id,actor,state,step,cleanup)
+        SELECT task_id,$2,state,step,cleanup FROM tasks WHERE task_id=$1",
+        &[&task, &actor],
+    )?;
+    Ok(())
+}
+fn submit(tx: &mut Transaction<'_>, g: &Grant, key: Option<&str>, input: Submit) -> Result<Value> {
+    let task = &input.task_id;
+    if !id(task) || key != Some(task) || input.plan_sha256 != g.plan.plan_sha256 {
+        return Err(Error::Invalid);
+    }
+    let spec = input.resources.launch().map_err(|_| Error::Invalid)?;
+    if spec.resources.vcpu > 1
+        || spec.resources.memory_mib > 1024
+        || spec.resources.scratch_gib > 4
+        || spec.lease_seconds > 3600
+    {
+        return Err(Error::Denied);
+    }
+    let resources = json!(input.resources).to_string();
+    let n=tx.execute("INSERT INTO tasks(task_id,owner_id,agent,runner,project,revision,plan_sha256,resources,expires_at)
+        SELECT $1,$2,$3,$4,$5,$6,$7,$8::text::jsonb,to_timestamp($9::bigint)
+        WHERE to_timestamp($9::bigint)>now() AND
+        (SELECT count(*) FROM tasks WHERE runner=$4 AND state IN ('queued','running'))<8
+        ON CONFLICT DO NOTHING",&[task,&g.owner,&g.agent,&g.plan.runner,&g.plan.project,&g.plan.revision,&g.plan.plan_sha256,&resources,&g.expires_at])?;
+    if n == 0 {
+        if tx.query_opt("SELECT 1 FROM tasks WHERE task_id=$1 AND agent=$2 AND owner_id=$3 AND plan_sha256=$4 AND resources=$5::text::jsonb",
+            &[task,&g.agent,&g.owner,&g.plan.plan_sha256,&resources])?.is_none(){
+            return Err(if tx.query_one("SELECT count(*) FROM tasks WHERE runner=$1 AND state IN ('queued','running')",&[&g.plan.runner])?.get::<_,i64>(0)>=8 {Error::Full}else{Error::Conflict});
+        }
+    } else {
+        event(tx, task, &g.agent)?;
+    }
+    read(
+        tx,
+        &g.owner,
+        Some(&g.agent),
+        Some(&g.plan.plan_sha256),
+        Some(task),
+        None,
+    )
+}
+fn claim(tx: &mut Transaction<'_>, g: &Grant, input: Claim) -> Result<Value> {
+    if input.plan_sha256 != g.plan.plan_sha256 || !g.active() {
+        return Err(Error::Denied);
+    }
+    let row=tx.query_opt("UPDATE tasks SET state='running',claim_id=gen_random_uuid(),
+        updated_at=clock_timestamp(),deadline=clock_timestamp()+((resources->>'ttl')::int+180)*interval '1 second'
+        WHERE task_id=(SELECT task_id FROM tasks WHERE owner_id=$1 AND agent=$2 AND runner=$3
+        AND plan_sha256=$4 AND expires_at>now() AND state='queued'
+        AND NOT EXISTS(SELECT 1 FROM tasks WHERE runner=$3 AND state='running')
+        AND NOT EXISTS(SELECT 1 FROM tasks t JOIN ownership o ON o.request_id=t.run_key
+            WHERE t.runner=$3 AND t.cleanup='unconfirmed' AND o.released_at IS NULL)
+        ORDER BY created_at,task_id LIMIT 1 FOR UPDATE SKIP LOCKED)
+        RETURNING task_id,replace(claim_id::text,'-',''),resources::text",
+        &[&g.owner,&g.agent,&g.plan.runner,&g.plan.plan_sha256])?;
+    let Some(row) = row else {
+        return Ok(json!({"task":null}));
+    };
+    let task: String = row.get(0);
+    event(tx, &task, &g.plan.runner)?;
+    let resources: Value =
+        serde_json::from_str(&row.get::<_, String>(2)).map_err(|_| Error::Unavailable)?;
+    Ok(
+        json!({"task":{"task_id":task,"claim_id":row.get::<_,String>(1),"resources":resources,"plan_sha256":g.plan.plan_sha256}}),
+    )
+}
+
+fn worker(tx: &mut Transaction<'_>, g: &Grant, task: &str, op: &str, body: Value) -> Result<Value> {
+    let claim = body["claim_id"]
+        .as_str()
+        .filter(|s| id(s))
+        .ok_or(Error::Invalid)?
+        .to_owned();
+    let row=tx.query_opt("SELECT state,run_key,delete_key,result_hash,expires_at>now() AND deadline>now() AS active FROM tasks
+        WHERE task_id=$1 AND claim_id=$2::text::uuid AND runner=$3 AND owner_id=$4 AND agent=$5 AND plan_sha256=$6 FOR UPDATE",
+        &[&task,&claim,&g.plan.runner,&g.owner,&g.agent,&g.plan.plan_sha256])?.ok_or(Error::Unknown)?;
+    let state: String = row.get("state");
+    let run: Option<String> = row.get("run_key");
+    if op == "finish" {
+        let input: Finish = parse(body)?;
+        if input.claim_id != claim {
+            return Err(Error::Denied);
+        }
+        let digest = hash(input.report.to_string().as_bytes());
+        if let Some(saved) = row.get::<_, Option<String>>("result_hash") {
+            return if digest == saved {
+                Ok(json!({"ok":true}))
+            } else {
+                Err(Error::Conflict)
+            };
+        }
+        if !matches!(state.as_str(), "running" | "unconfirmed") {
+            return Err(Error::Conflict);
+        }
+        let (outcome, cleanup, report) = if input.report.is_null() {
+            // Without a journal the executor could not dispatch a launch.
+            let cleanup = if run.is_none() {
+                "not_needed"
+            } else {
+                "unconfirmed"
+            };
+            ("unconfirmed", cleanup, None)
+        } else {
+            let run = run.ok_or(Error::Conflict)?;
+            let delete: String = row.get("delete_key");
+            let outcome = report::validate(&input.report, task, &g.plan)?;
+            let cid = input.report["cell_id"].as_str().ok_or(Error::Invalid)?;
+            let proof=tx.query_one("SELECT EXISTS (SELECT 1 FROM operations WHERE actor=$1 AND request_id=$2 AND verb='run' AND state='ok' AND cell_id=$3),
+                    EXISTS(SELECT 1 FROM operations WHERE actor=$1 AND request_id=$4 AND verb='delete' AND state='ok' AND cell_id=$3)",
+                    &[&g.plan.runner,&run,&cid,&delete])?;
+            if !proof.get::<_, bool>(0) {
+                return Err(Error::Conflict);
+            }
+            let cleanup = if input.report["cleanup_verified"] == true {
+                if !proof.get::<_, bool>(1) {
+                    return Err(Error::Conflict);
+                }
+                "verified"
+            } else {
+                "unconfirmed"
+            };
+            (outcome, cleanup, Some(input.report.to_string()))
+        };
+        tx.execute("UPDATE tasks SET state=$2,cleanup=$3,report=$4::text::jsonb,had_report=($4::text IS NOT NULL),
+            updated_at=clock_timestamp(),finished_at=clock_timestamp(),result_hash=$5 WHERE task_id=$1",
+            &[&task,&outcome,&cleanup,&report,&digest])?;
+    } else {
+        if state != "running" {
+            return Err(Error::Conflict);
+        }
+        match op {
+            "journal" => {
+                let j: Journal = parse(body)?;
+                if !g.active() || !row.get::<_, bool>("active") {
+                    return Err(Error::Denied);
+                }
+                if j.claim_id != claim || !id(&j.run) || !id(&j.delete) || j.run == j.delete {
+                    return Err(Error::Invalid);
+                }
+                if run.is_some() {
+                    return Err(Error::Conflict);
+                }
+                if tx
+                    .query_opt(
+                        "SELECT 1 FROM operations WHERE request_id IN ($1,$2) LIMIT 1",
+                        &[&j.run, &j.delete],
+                    )?
+                    .is_some()
+                {
+                    return Err(Error::Conflict);
+                }
+                tx.execute("UPDATE tasks SET run_key=$2,delete_key=$3,updated_at=clock_timestamp() WHERE task_id=$1",&[&task,&j.run,&j.delete])?;
+            }
+            "progress" => {
+                let p: Progress = parse(body)?;
+                if p.claim_id != claim || run.is_none() || !g.plan.steps.contains(&p.step) {
+                    return Err(Error::Invalid);
+                }
+                tx.execute(
+                    "UPDATE tasks SET step=$2,updated_at=clock_timestamp() WHERE task_id=$1",
+                    &[&task, &p.step],
+                )?;
+            }
+            _ => return Err(Error::Invalid),
+        }
+    }
+    event(tx, task, &g.plan.runner)?;
+    Ok(json!({"ok":true}))
+}
+fn dispatch(
+    tx: &mut Transaction<'_>,
+    a: Access<'_>,
+    method: &str,
+    path: &[&str],
+    key: Option<&str>,
+    body: Value,
+) -> Result<Value> {
+    if matches!(a, Access::Member(_)) && method != "GET" {
+        return Err(Error::Denied);
+    }
+    if let Access::Agent(g) = a
+        && !g.active()
+    {
+        return Err(Error::Denied);
+    }
+    if let (Access::Agent(g), "POST", []) = (a, method, path) {
+        return submit(tx, g, key, parse(body)?);
+    }
+    if let (Access::Agent(g), "POST", [task, "cancel"]) = (a, method, path) {
+        if !id(task) || key != Some(*task) || body != json!({}) {
+            return Err(Error::Invalid);
+        }
+        let changed=tx.execute("UPDATE tasks SET state='cancelled',cleanup='not_needed',finished_at=clock_timestamp(),updated_at=clock_timestamp()
+            WHERE task_id=$1 AND owner_id=$2 AND agent=$3 AND plan_sha256=$4 AND state='queued'",
+            &[task,&g.owner,&g.agent,&g.plan.plan_sha256])?;
+        if changed == 1 {
+            event(tx, task, &g.agent)?;
+        }
+        let current = read(
+            tx,
+            &g.owner,
+            Some(&g.agent),
+            Some(&g.plan.plan_sha256),
+            Some(task),
+            None,
+        )?;
+        if current["state"] != "cancelled" {
+            return Err(Error::Conflict);
+        }
+        return Ok(current);
+    }
+    if key.is_some() {
+        return Err(Error::Invalid);
+    }
+    match (a, method, path) {
+        (Access::Worker(g), "POST", ["claim"]) => claim(tx, g, parse(body)?),
+        (Access::Worker(g), "POST", [task, op]) if id(task) => worker(tx, g, task, op, body),
+        (Access::Member(_) | Access::Agent(_), "GET", _) => {
+            let (task, before) = match path {
+                [] => (None, None),
+                [task] if id(task) => (Some(*task), None),
+                ["before", cursor] if id(cursor) => (None, Some(*cursor)),
+                _ => return Err(Error::Invalid),
+            };
+            match a {
+                Access::Member(owner) => {
+                    let mut result = read(tx, owner, None, None, task, before)?;
+                    result["task_owner"] = json!(owner);
+                    Ok(result)
+                }
+                Access::Agent(g) => read(
+                    tx,
+                    &g.owner,
+                    Some(&g.agent),
+                    Some(&g.plan.plan_sha256),
+                    task,
+                    before,
+                ),
+                _ => unreachable!(),
+            }
+        }
+        _ => Err(Error::Denied),
+    }
+}
+mod report;
+
+/// Independent, bounded sessions for list/detail. Neither a slow reader nor a
+/// lost read connection can interrupt the writer's session advisory lock.
+pub(super) struct Readers {
+    slots: [std::sync::Mutex<Option<postgres::Client>>; 3],
+    connect: Box<dyn Fn() -> std::io::Result<postgres::Client> + Send + Sync>,
+}
+impl Readers {
+    pub(super) fn new(
+        connect: impl Fn() -> std::io::Result<postgres::Client> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            slots: Default::default(),
+            connect: Box::new(connect),
+        }
+    }
+    fn get(&self, a: Access<'_>, path: &[&str], key: Option<&str>) -> Result<Value> {
+        let mut slot = self
+            .slots
+            .iter()
+            .find_map(|m| m.try_lock().ok())
+            .ok_or(Error::Unavailable)?;
+        if slot.as_ref().is_none_or(postgres::Client::is_closed) {
+            *slot = Some((self.connect)().map_err(|_| Error::Unavailable)?);
+        }
+        let mut tx = slot
+            .as_mut()
+            .ok_or(Error::Unavailable)?
+            .build_transaction()
+            .read_only(true)
+            .isolation_level(postgres::IsolationLevel::RepeatableRead)
+            .start()?;
+        if tx
+            .query_one("SELECT pg_is_in_recovery()", &[])?
+            .get::<_, bool>(0)
+        {
+            return Err(Error::Unavailable);
+        }
+        let value = dispatch(&mut tx, a, "GET", path, key, Value::Null)?;
+        tx.commit()?;
+        Ok(value)
+    }
+}
+impl Writer {
+    pub fn maintain_tasks(&self) -> Result<()> {
+        let mut db = self.0.lock().map_err(|_| Error::Unavailable)?;
+        Self::primary(db.query_one("SELECT NOT pg_is_in_recovery()", &[]).ok());
+        let mut tx = db.transaction()?;
+        // Never redeliver a claimed job. A missing worker is ambiguous.
+        // The original claimant may still submit its matching receipt.
+        tx.execute(
+            "WITH changed AS (UPDATE tasks SET
+            state=CASE WHEN state='queued' THEN 'cancelled' ELSE 'unconfirmed' END,
+            cleanup=CASE WHEN run_key IS NULL THEN 'not_needed' ELSE 'unconfirmed' END,
+            updated_at=clock_timestamp(),finished_at=clock_timestamp()
+            WHERE task_id IN (SELECT task_id FROM tasks WHERE (state='queued' AND expires_at<=now())
+                OR (state='running' AND deadline<=now()) LIMIT 100 FOR UPDATE SKIP LOCKED)
+            RETURNING task_id,state,step,cleanup)
+            INSERT INTO task_events(task_id,actor,state,step,cleanup)
+            SELECT task_id,'controller',state,step,cleanup FROM changed",
+            &[],
+        )?;
+        tx.execute("UPDATE tasks SET report=NULL WHERE task_id IN (SELECT task_id FROM tasks WHERE report IS NOT NULL
+             AND finished_at <= now()-interval '7 days' ORDER BY finished_at LIMIT 100 FOR UPDATE SKIP LOCKED)",&[])?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn task(
+        &self,
+        a: Access<'_>,
+        method: &str,
+        path: &[&str],
+        key: Option<&str>,
+        body: Value,
+    ) -> Result<Value> {
+        if method == "GET" {
+            return self.1.get(a, path, key);
+        }
+        let mut db = self.0.lock().map_err(|_| Error::Unavailable)?;
+        Self::primary(db.query_one("SELECT NOT pg_is_in_recovery()", &[]).ok());
+        let mut tx = db.transaction()?;
+        let value = dispatch(&mut tx, a, method, path, key, body)?;
+        tx.commit()?;
+        Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+pub(super) use tests::test_task_history;

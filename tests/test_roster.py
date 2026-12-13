@@ -32,19 +32,23 @@ class RosterTest(unittest.TestCase):
                 self.assertEqual((base / dest).exists(), not reject)
 
             start = "first/controller"
-            for role, kind, quota, valid in [
+            for index, (role, kind, quota, valid) in enumerate([
                 ("manager", "service", 2, False), ("manager", "user", 0, False),
                 ("manager", "user", 9, False), ("operator", "user", 1, False),
+                ("member", "service", 0, False), ("member", "user", 1, False),
+                ("submitter", "user", 0, False), ("submitter", "service", 1, False),
+                ("member", "user", 0, True), ("submitter", "service", 0, True),
                 ("manager", "user", 2, True),
-            ]:
+            ]):
+                folder = f"calendar-{index}"
                 (base/"accounts.json").write_text(json.dumps({
                     "alice": {"role":role, "kind":kind, "quota":quota}}))
                 result = subprocess.run([sys.executable, "-B", DEPLOY/"schedule.py",
-                                         start, "first/ca.key", "calendar", "--accounts",
+                                         start, "first/ca.key", folder, "--accounts",
                                          "accounts.json"], cwd=base, capture_output=True)
                 self.assertEqual(result.returncode, 0 if valid else 1, result.stderr)
-                self.assertEqual((base/"calendar/api-alice/cert.der").exists(), valid)
-                self.assertEqual((base/"calendar").exists(), valid)
+                self.assertEqual((base/folder/"api-alice/cert.der").exists(), valid)
+                self.assertEqual((base/folder).exists(), valid)
             pin = hashlib.sha256((base / "two.pub").read_bytes()).hexdigest()
             change(start, "bad", "--enroll", "two", "two.pub", "0"*64, reject=True)
             change(start, "bad", "--enroll", "operator", "two.pub", pin, reject=True)

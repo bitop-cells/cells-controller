@@ -1,5 +1,6 @@
 //! PostgreSQL storage for the single-writer service. Connections use
 //! verified server names and the dedicated CNPG CA. No URI in argv or logs.
+pub mod tasks;
 use postgres::{Client, config::SslMode};
 use rustls::{
     ClientConfig, RootCertStore,
@@ -45,7 +46,7 @@ fn connect(dir: &Path) -> io::Result<Client> {
 
 /// Session lock, independent of the short placement lock. A lost database
 /// session must terminate this process and all of its agent connections.
-pub struct Writer(std::sync::Mutex<Client>);
+pub struct Writer(std::sync::Mutex<Client>, tasks::Readers);
 impl Writer {
     pub fn acquire(dir: &Path) -> io::Result<Self> {
         let mut db = connect(dir)?;
@@ -57,7 +58,11 @@ impl Writer {
             return Err(io::Error::other("another controller holds the writer lock"));
         }
         Ledger::initialize(dir)?;
-        Ok(Self(std::sync::Mutex::new(db)))
+        let dir = dir.to_owned();
+        Ok(Self(
+            std::sync::Mutex::new(db),
+            tasks::Readers::new(move || connect(&dir)),
+        ))
     }
     /// Reuse the authenticated session. Release the guard before worker I/O.
     /// claim() still repeats the quota test under its transaction lock.
@@ -531,7 +536,18 @@ mod tests {
             &[&cid, &lost],
         )
         .unwrap();
-        let writer = Writer(std::sync::Mutex::new(db));
+        let socket = dir.to_owned();
+        let writer = Writer(
+            std::sync::Mutex::new(db),
+            tasks::Readers::new(move || {
+                postgres::Config::new()
+                    .host_path(&socket)
+                    .user("cells")
+                    .dbname("postgres")
+                    .connect(postgres::NoTls)
+                    .map_err(db_error)
+            }),
+        );
         let reference = format!("{cid}@1");
         let cmd = ["get", &reference, "report.txt", "0"];
         let key = "4".repeat(32);
@@ -573,5 +589,6 @@ mod tests {
                 .unwrap(),
             None
         );
+        tasks::test_task_history(&writer);
     }
 }

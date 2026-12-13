@@ -63,9 +63,10 @@ def main():
         require(re.fullmatch("[a-z][a-z0-9-]{0,24}", name) and name != "operator"
                 and not name.endswith("-") and "api-"+name not in peers
                 and isinstance(rule, dict) and set(rule) == {"role","kind","quota"} and rule["kind"] in ("service","user")
-                and rule["role"] in ("viewer","runner","manager")
-                and (rule["role"] != "manager" or rule["kind"] == "user") and type(rule["quota"]) is int
-                and (1 <= rule["quota"] <= 8 if rule["role"] != "viewer" else rule["quota"] == 0),
+                and rule["role"] in ("viewer","runner","manager","member","submitter")
+                and (rule["role"] not in ("manager","member") or rule["kind"] == "user")
+                and (rule["role"] != "submitter" or rule["kind"] == "service") and type(rule["quota"]) is int
+                and (1 <= rule["quota"] <= 8 if rule["role"] in ("runner","manager") else rule["quota"] == 0),
                 "invalid API account")
     require(not any(n.startswith("api-") for n in peers), "reserved alias prefix")
     a.out.mkdir(mode=0o700)

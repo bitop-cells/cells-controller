@@ -1,5 +1,6 @@
 //! Private HTTPS adapter. Roles come from pinned certificates, never headers.
 //! No endpoint accepts arbitrary argv. Each connection serves a single request.
+mod tasks;
 mod transfer;
 use super::*;
 use cells_controller::pg;
@@ -24,6 +25,8 @@ type Answer = Response<Body>;
 #[serde(rename_all = "lowercase")]
 enum Role {
     Viewer,
+    Member,
+    Submitter,
     Runner,
     Manager,
     Operator,
@@ -34,11 +37,15 @@ struct Account {
     role: Role,
     kind: String,
     quota: u16,
+    #[serde(skip)]
+    grant: Option<Arc<pg::tasks::Grant>>,
 }
 impl Account {
     fn valid_for_roster(&self) -> bool {
         matches!(self.kind.as_str(), "user" | "service")
             && match self.role {
+                Role::Member => self.kind == "user" && self.quota == 0,
+                Role::Submitter => self.kind == "service" && self.quota == 0,
                 Role::Viewer => self.quota == 0,
                 Role::Runner => (1..=8).contains(&self.quota),
                 Role::Manager => self.kind == "user" && (1..=8).contains(&self.quota),
@@ -47,6 +54,9 @@ impl Account {
     }
 }
 impl Role {
+    fn fleet(&self) -> bool {
+        matches!(self, Self::Viewer | Self::Manager | Self::Operator)
+    }
     // Ownership is checked separately for runner requests. Keep new verbs opt-in.
     fn may_mutate(&self, method: &str, path: &[&str]) -> bool {
         match (method, path) {
@@ -82,12 +92,14 @@ fn roster(hub: &Hub) -> io::Result<Roster> {
         }
         seen.push(pin);
     }
+    tasks::configure(&mut map)?;
     map.insert(
         "operator".into(),
         Account {
             role: Role::Operator,
             kind: "user".into(),
             quota: 0,
+            grant: None,
         },
     );
     Ok(map)
@@ -242,6 +254,15 @@ fn route(
     if method == "POST" && path == "/v1/placements/preview" {
         return preview(hub, actor, account, key, body);
     }
+    if method == "GET" && path == "/v1/me" {
+        return tasks::identity(account, actor);
+    }
+    if path == "/v1/tasks" || path.starts_with("/v1/tasks/") {
+        return tasks::handle(hub, actor, account, method, path, key, body);
+    }
+    if matches!(account.role, Role::Member | Role::Submitter) {
+        return denied();
+    }
     let key = key.unwrap_or("");
     let Ok(dir) = variable("CELLS_PG_DIR") else {
         return failed();
@@ -250,20 +271,13 @@ fn route(
     let principal = (actor, account.quota);
     let call = |args: &[&str]| hub.execute(args, None, principal);
     let admin = account.role == Role::Operator;
-    let fleet = account.role != Role::Runner;
+    let fleet = account.role.fleet();
     let parts = path.split('/').collect::<Vec<_>>();
     let ["", "v1", tail @ ..] = parts.as_slice() else {
         return error(404, "unknown route");
     };
     if method == "GET" {
         match tail {
-            ["me"] => {
-                let mut me = json!({"principal":actor,"role":format!("{:?}",account.role).to_lowercase(),"kind":account.kind,"max_cells":if admin{None}else{Some(account.quota)}});
-                if account.role == Role::Runner {
-                    me["file_transfer"] = json!("chunks-v1");
-                }
-                return reply(200, me);
-            }
             ["hosts"] | ["overview"] | ["cells"] if fleet => {
                 return outcome(call(&[if tail[0] == "cells" { "list" } else { tail[0] }]));
             }
@@ -438,7 +452,7 @@ async fn handle(
         return Ok(bad());
     }
     if head.uri.path() == "/v1/events" && head.method == "GET" {
-        if account.role == Role::Runner {
+        if !account.role.fleet() {
             return Ok(denied());
         }
         let cursor = match head.headers.get("last-event-id") {
@@ -458,7 +472,20 @@ async fn handle(
             Err(_) => failed(),
         });
     }
-    let limit = transfer::body_limit(&account.role, head.method.as_str(), head.uri.path());
+    let limit = if account.role == Role::Runner
+        && account.grant.is_some()
+        && head.method == "POST"
+        && head
+            .uri
+            .path()
+            .strip_prefix("/v1/tasks/")
+            .and_then(|p| p.strip_suffix("/finish"))
+            .is_some_and(valid_hex)
+    {
+        256 * 1024
+    } else {
+        transfer::body_limit(&account.role, head.method.as_str(), head.uri.path())
+    };
     let Ok(Ok(bytes)) = timeout(Duration::from_secs(4), Limited::new(body, limit).collect()).await
     else {
         return Ok(bad());
@@ -502,6 +529,17 @@ async fn handle(
 }
 pub(super) fn start(listener: TcpListener, hub: Arc<Hub>) -> io::Result<()> {
     let accounts = Arc::new(roster(&hub)?);
+    let maintenance = Arc::downgrade(&hub);
+    thread::spawn(move || {
+        while let Some(hub) = maintenance.upgrade() {
+            let Some(writer) = &hub.writer else { break };
+            if writer.maintain_tasks().is_err() {
+                eprintln!("task maintenance unavailable");
+            }
+            drop(hub);
+            thread::sleep(Duration::from_secs(30));
+        }
+    });
     listener.set_nonblocking(true)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -583,6 +621,7 @@ mod tests {
                 role,
                 kind: kind.into(),
                 quota,
+                grant: None,
             }
             .valid_for_roster()
         };
@@ -621,9 +660,8 @@ mod tests {
             );
         }
     }
-    #[test]
-    fn preview_route_checks_identity_key_input_and_load_before_dispatch() {
-        let hub = Hub {
+    fn isolated_hub() -> Hub {
+        Hub {
             hosts: vec![],
             sessions: Default::default(),
             state: Default::default(),
@@ -633,7 +671,46 @@ mod tests {
             sites: None,
             writer: None,
             preview_gate: Default::default(),
-        };
+        }
+    }
+
+    #[test]
+    fn task_only_identities_never_reach_fleet_routes() {
+        let hub = isolated_hub();
+        for role in [Role::Member, Role::Submitter] {
+            let kind = if role == Role::Member {
+                "user"
+            } else {
+                "service"
+            };
+            let account = Account {
+                role,
+                kind: kind.into(),
+                quota: 0,
+                grant: None,
+            };
+            assert!(account.valid_for_roster());
+            assert!(!account.role.fleet());
+            for (method, path) in [
+                ("GET", "/v1/overview"),
+                ("GET", "/v1/events"),
+                ("GET", "/v1/cells"),
+                ("POST", "/v1/cells"),
+                ("GET", "/v1/operations/11111111111111111111111111111111"),
+                ("POST", "/v1/placements/preview"),
+                ("POST", "/v1/hosts/worker/drain"),
+            ] {
+                assert_eq!(
+                    route(&hub, "one", &account, method, path, None, json!({})).status(),
+                    403
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn preview_route_checks_identity_key_input_and_load_before_dispatch() {
+        let hub = isolated_hub();
         let call = |role, key, body| {
             route(
                 &hub,
@@ -642,6 +719,7 @@ mod tests {
                     role,
                     kind: "service".into(),
                     quota: 1,
+                    grant: None,
                 },
                 "POST",
                 "/v1/placements/preview",
@@ -704,6 +782,8 @@ mod tests {
             let parts = path.split('/').collect::<Vec<_>>();
             for (role, allowed) in [
                 (Role::Viewer, false),
+                (Role::Submitter, false),
+                (Role::Member, false),
                 (Role::Runner, runner),
                 (Role::Manager, manager),
                 (Role::Operator, operator),

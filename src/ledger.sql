@@ -44,3 +44,49 @@ BEGIN
 END $$;
 CREATE OR REPLACE TRIGGER audit_transition AFTER INSERT OR UPDATE OF state
  ON operations FOR EACH ROW EXECUTE FUNCTION cells_audit();
+
+-- Job identity and owner are independent of any ephemeral allocation.
+CREATE TABLE IF NOT EXISTS tasks (
+    task_id text PRIMARY KEY,
+    owner_id text NOT NULL,
+    agent text NOT NULL,
+    runner text NOT NULL,
+    project text NOT NULL,
+    revision text NOT NULL,
+    plan_sha256 text NOT NULL,
+    resources jsonb NOT NULL,
+    expires_at timestamptz NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    deadline timestamptz,
+    claim_id uuid UNIQUE,
+    run_key text UNIQUE,
+    delete_key text UNIQUE,
+    step text,
+    state text NOT NULL DEFAULT 'queued'
+        CHECK (state IN ('queued','running','succeeded','failed','cancelled','unconfirmed')),
+    cleanup text NOT NULL DEFAULT 'pending'
+        CHECK (cleanup IN ('pending','verified','unconfirmed','not_needed')),
+    report jsonb,
+    had_report boolean NOT NULL DEFAULT false,
+    finished_at timestamptz,
+    result_hash text
+);
+CREATE INDEX IF NOT EXISTS tasks_owner_recent ON tasks(owner_id,created_at DESC,task_id DESC);
+CREATE INDEX IF NOT EXISTS tasks_agent_recent ON tasks(owner_id,agent,plan_sha256,created_at DESC,task_id DESC);
+CREATE INDEX IF NOT EXISTS tasks_worker_active ON tasks(runner,created_at) WHERE state IN ('queued','running');
+CREATE UNIQUE INDEX IF NOT EXISTS tasks_one_running ON tasks(runner) WHERE state='running';
+CREATE INDEX IF NOT EXISTS tasks_report_retention ON tasks(finished_at) WHERE report IS NOT NULL;
+CREATE INDEX IF NOT EXISTS tasks_queue_expiry ON tasks(expires_at) WHERE state='queued';
+CREATE INDEX IF NOT EXISTS tasks_run_expiry ON tasks(deadline) WHERE state='running';
+CREATE INDEX IF NOT EXISTS tasks_pending_cleanup ON tasks(runner,run_key) WHERE cleanup='unconfirmed';
+CREATE TABLE IF NOT EXISTS task_events (
+    seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    task_id text NOT NULL REFERENCES tasks(task_id),
+    actor text NOT NULL,
+    state text NOT NULL,
+    step text,
+    cleanup text NOT NULL,
+    recorded_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE INDEX IF NOT EXISTS task_events_history ON task_events(task_id,seq);

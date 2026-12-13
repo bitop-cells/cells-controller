@@ -1,0 +1,180 @@
+use super::*;
+
+pub(crate) fn test_task_history(writer: &Writer) {
+    let mut g: Grant = parse(
+        json!({"owner":"nick","agent":"codex","expires_at":4102444800_i64,"plan":{
+            "project":"demo","runner":"builder","revision":"a".repeat(40),"sha256":"b".repeat(64),
+            "steps":["test.sh"],"artifacts":["report.txt"],"plan_sha256":"c".repeat(64)
+        }}),
+    )
+    .unwrap();
+    let task = "d".repeat(32);
+    let submit = json!({"task_id":task,"resources":{"class":"nano","image":"busybox","ttl":120},"plan_sha256":g.plan.plan_sha256});
+    let call = |a, m, p: &[&str], k: Option<&str>, b| writer.task(a, m, p, k, b);
+    let agent = Access::Agent(&g);
+    let worker = Access::Worker(&g);
+    let member = Access::Member("nick");
+    assert_eq!(
+        call(member, "POST", &[], Some(&task), submit.clone()),
+        Err(Error::Denied)
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            call(agent, "POST", &[], Some(&task), submit.clone()).unwrap()["state"],
+            "queued"
+        );
+    }
+    assert_eq!(
+        call(Access::Member("bob"), "GET", &[], None, json!({})).unwrap()["tasks"],
+        json!([])
+    );
+    assert_eq!(
+        call(Access::Member("bob"), "GET", &[&task], None, json!({})),
+        Err(Error::Unknown)
+    );
+    assert_eq!(
+        call(member, "GET", &[&task], None, json!({})).unwrap()["task_owner"],
+        "nick"
+    );
+    let payload = json!({"plan_sha256":g.plan.plan_sha256});
+    let claim = call(worker, "POST", &["claim"], None, payload.clone()).unwrap()["task"].clone();
+    assert_eq!(claim["task_id"], task);
+    assert_eq!(
+        call(worker, "POST", &["claim"], None, payload.clone()).unwrap()["task"],
+        Value::Null
+    );
+    assert_eq!(
+        call(agent, "POST", &[&task, "cancel"], Some(&task), json!({})),
+        Err(Error::Conflict)
+    );
+    let token = &claim["claim_id"];
+    let run = "7".repeat(32);
+    let delete = "8".repeat(32);
+    let cid = format!("c-{}", "b".repeat(32));
+    let j = json!({"run":run,"delete":delete,"claim_id":token});
+    assert_eq!(
+        call(worker, "POST", &[&task, "journal"], None, j.clone()).unwrap()["ok"],
+        true
+    );
+    assert_eq!(
+        call(worker, "POST", &[&task, "journal"], None, j),
+        Err(Error::Conflict)
+    );
+    call(
+        worker,
+        "POST",
+        &[&task, "progress"],
+        None,
+        json!({"claim_id":token,"step":"test.sh"}),
+    )
+    .unwrap();
+    let report = json!({"task_id":task,"revision":g.plan.revision,"sha256":g.plan.sha256,"plan_sha256":g.plan.plan_sha256,
+        "cell_id":cid,"generation":1,"steps":[{"script":"test.sh","log":"done","exit_code":0}],
+        "artifacts":[{"name":"report.txt","size":2,"text":"ok","sha256":hash(b"ok")}],"missing":[],
+        "cleanup_verified":true,"cleanup_error":null,"failure":null});
+    let body = json!({"claim_id":token,"report":report});
+    let finish = |b| call(worker, "POST", &[&task, "finish"], None, b);
+    assert_eq!(finish(body.clone()), Err(Error::Conflict));
+    let mut bad = body.clone();
+    bad["report"]["artifacts"][0]["text"] = json!("no");
+    assert_eq!(finish(bad), Err(Error::Invalid));
+    writer
+        .0
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO operations(request_id,actor,verb,state,cell_id) VALUES
+        ($1,'builder','run','ok',$3),($2,'builder','delete','ok',$3)",
+            &[&run, &delete, &cid],
+        )
+        .unwrap();
+    for _ in 0..2 {
+        finish(body.clone()).unwrap();
+    }
+    assert_eq!(
+        finish(json!({"claim_id":token,"report":null})),
+        Err(Error::Conflict)
+    );
+    let saved = call(member, "GET", &[&task], None, json!({})).unwrap();
+    assert_eq!(saved["report_expired"], false);
+    assert_eq!(saved["events"][0]["state"], "queued");
+    assert_eq!(
+        saved["events"].as_array().unwrap().last().unwrap()["cleanup"],
+        "verified"
+    );
+    assert_eq!(saved["state"], "succeeded");
+    assert_eq!(saved["cleanup"], "verified");
+    assert_eq!(saved["report"], report);
+    writer
+        .0
+        .lock()
+        .unwrap()
+        .execute("UPDATE tasks SET finished_at=now()-interval '8 days'", &[])
+        .unwrap();
+    assert_eq!(
+        call(member, "GET", &[&task], None, json!({})).unwrap()["report"],
+        Value::Null
+    );
+    writer.maintain_tasks().unwrap();
+    // The read path never waits for the mutation session.
+    {
+        let _guard = writer.0.lock().unwrap();
+        let expired = call(member, "GET", &[&task], None, json!({})).unwrap();
+        assert_eq!(expired["report_expired"], true);
+        assert_eq!(expired["report"], Value::Null);
+    }
+    let mut more = submit;
+    for c in ["e", "f"] {
+        let id = c.repeat(32);
+        more["task_id"] = json!(id);
+        call(agent, "POST", &[], Some(&id), more.clone()).unwrap();
+        if c == "e" {
+            assert_eq!(
+                call(agent, "POST", &[&id, "cancel"], Some(&id), json!({})).unwrap()["state"],
+                "cancelled"
+            );
+        } else {
+            call(worker, "POST", &["claim"], None, payload.clone()).unwrap();
+            writer
+                .0
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE tasks SET deadline=now()-interval '1 second' WHERE task_id=$1",
+                    &[&id],
+                )
+                .unwrap();
+            writer.maintain_tasks().unwrap();
+            assert_eq!(
+                call(worker, "POST", &["claim"], None, payload.clone()).unwrap()["task"],
+                Value::Null
+            );
+            assert_eq!(
+                call(member, "GET", &[&id], None, json!({})).unwrap()["state"],
+                "unconfirmed"
+            );
+        }
+    }
+    // Identical creation times still paginate deterministically. A foreign
+    // cursor must reveal no ordering information about another owner.
+    writer.0.lock().unwrap().execute("INSERT INTO tasks(task_id,owner_id,agent,runner,project,revision,plan_sha256,resources,expires_at,state,created_at)
+        SELECT md5(i::text),'older','agent','runner','project','revision','hash','{}',now(),'cancelled',now()
+        FROM generate_series(1,101) AS i",&[]).unwrap();
+    let older = Access::Member("older");
+    let first = call(older, "GET", &[], None, json!({})).unwrap();
+    assert_eq!(first["tasks"].as_array().unwrap().len(), 100);
+    let cursor = first["next_before"].as_str().unwrap();
+    let next = call(older, "GET", &["before", cursor], None, json!({})).unwrap();
+    assert_eq!(next["tasks"].as_array().unwrap().len(), 1);
+    assert!(next.get("next_before").is_none());
+    assert_ne!(next["tasks"][0]["task_id"], cursor);
+    assert_eq!(
+        call(older, "GET", &["before", &task], None, json!({})).unwrap()["tasks"],
+        json!([])
+    );
+    g.expires_at = 1;
+    assert_eq!(
+        writer.task(Access::Agent(&g), "GET", &[], None, json!({})),
+        Err(Error::Denied)
+    );
+}

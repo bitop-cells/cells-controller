@@ -21,7 +21,23 @@ PostgreSQL 17.
 cargo test --locked --features pg isolated_postgres_quota_recovery -- --ignored
 ```
 
-Offline tooling (Python cryptography 50):
+## Delegated tasks
+
+The PG build adds durable task history on startup. Configure
+`CELLS_TASK_GRANTS` with a read-only JSON array of approved plans to
+enable execution through a service submitter and a dedicated service
+runner. A member can read only their own history. A submitter needs an
+active grant. Neither identity can touch fleet operations. Use a separate
+executor with a persistent journal and a pinned project directory.
+
+See the [task protocol](https://github.com/bitop-cells/cells-docs/blob/main/API.md#delegated-tasks)
+and [executor setup](https://github.com/bitop-cells/cells-mcp#controller-managed-tasks).
+The roster and grant file are read at startup. Coordinate any rollout
+with existing claims, credentials, and the current single writer.
+
+## Offline tooling
+
+Use Python cryptography 50.
 - `deploy/roster.py CURRENT` checks current public client pins. Use
   `--issuer CA_KEY --out NEW --renew` to reissue still-valid client leaves
   on their existing keys. Use --enroll HOST SPKI_DER VERIFIED_SHA256 instead
