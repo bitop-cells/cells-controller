@@ -1,6 +1,33 @@
 # cells-controller
 
-## Single-writer service
+## Cluster controller
+
+Build and test with `cargo build --locked --features pg --release` and
+`cargo test --locked --features pg`. Set CELLS_PG_DIR to a read-only
+projection of password and ca.crt and CELLS_PG_HOST to a verified DNS name
+(database and role: cells). The server requires TLS 1.3 with X25519MLKEM768.
+With PG configured, the ready subcommand checks ledger access. One writer
+session and a separate placement lock protect a single deployment. Never run
+an independent SQLite scheduler against these hosts. CELLS_SITES points to
+an operator-managed JSON map from each enrolled alias to region, zone, pool,
+arch and trust labels. The roster must match exactly.
+
+Offline tooling (Python cryptography 50):
+- `deploy/roster.py CURRENT` checks current public client pins. Use
+  `--issuer CA_KEY --out NEW --renew` to reissue still-valid client leaves
+  on their existing keys. Use --enroll HOST SPKI_DER VERIFIED_SHA256 instead
+  for an independently authenticated host, or --out NEW --revoke HOST to
+  exclude a host. Run tests/test_roster.py on disposable identities.
+  This does not deploy changes, renew a server or recover a compromised key.
+  Update the site map, create a fresh server identity with the new pins,
+  stop new work, coordinate the client and server switch and reconnect.
+  Do not remove an owner until all its allocations have been reconciled.
+- `deploy/release.py verify PUBLIC_DIR RELEASE.json --bin BINARY_DIR`
+  requires both Ed25519 and ML-DSA-65 signatures and compares the Linux
+  binaries to their signed SHA-256 hashes. Verify the emitted registry
+  digest against the actual deployment. Pin the public keys separately.
+
+## Standalone single-writer service
 
 The Rust binary uses the shared router with persistent [hybrid TLS 1.3](https://github.com/bitop-cells/cells-docs/blob/main/CONTROL-PLANE.md)
 sessions. No SSH or HTTP listener is required. Build with `cargo build --locked`.
