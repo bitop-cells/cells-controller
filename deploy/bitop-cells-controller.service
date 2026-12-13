@@ -1,0 +1,38 @@
+[Unit]
+Description=Bitop Cells single-writer controller
+After=network-online.target tailscaled.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+DynamicUser=yes
+StateDirectory=bitop-cells-controller
+StateDirectoryMode=0700
+LoadCredential=key.der:/etc/bitop-cells/key.der
+LoadCredential=ca.der:/etc/bitop-cells/ca.der
+LoadCredential=cert.der:/etc/bitop-cells/cert.der
+LoadCredential=operator.der:/etc/bitop-cells/operator.der
+LoadCredential=fleet:/etc/bitop-cells/fleet
+LoadCredential=bitop-coder-03-lan.der:/etc/bitop-cells/bitop-coder-03-lan.der
+LoadCredential=bitop-coder-02-lan.der:/etc/bitop-cells/bitop-coder-02-lan.der
+LoadCredential=bitop-coder-01-lan.der:/etc/bitop-cells/bitop-coder-01-lan.der
+EnvironmentFile=/etc/bitop-cells/listen
+ExecStart=/usr/local/libexec/cells-controller
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=100.64.0.0/10
+Restart=on-failure
+RestartSec=8
+UMask=0077
+MemoryMax=192M
+TasksMax=80
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

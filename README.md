@@ -1,8 +1,28 @@
 # cells-controller
 
+## Single-writer service
+
+The Rust binary uses the shared router with persistent [hybrid TLS 1.3](https://github.com/bitop-cells/cells-docs/blob/main/CONTROL-PLANE.md)
+sessions. No SSH or HTTP listener is required. Build with `cargo build --locked`.
+The example systemd unit in deploy/ binds a literal private address from
+/etc/bitop-cells/listen (CELLS_LISTEN=IP:PORT). The roster and public pins
+must match the unit's LoadCredential directives. Keep the private key on its
+originating host. Protect the SQLite StateDirectory and back it up before migration.
+
+For pilot enrollment generate a fresh Ed25519 PKCS#8 DER key locally on
+the controller and each agent. Export only SubjectPublicKeyInfo DER files,
+verify ownership out of band and name host public files ALIAS.pub.
+Run `python3 deploy/issue.py NEW-DIR ADDRESS:PORT SERVER.pub HOST.pub ...`
+on the trusted Mac with Python cryptography. This creates a *new* trust set,
+not a renewal. The controller receives only controller/ files alongside its
+original key.der. Each host gets only its named directory alongside its own
+key.der. The operator keeps operator/ as the CLI link directory, and ca.key
+separate and offline. Never commit generated files. The CLI enabled marker
+is created only after the previous writer is quiesced.
+
 ## Live fleet library
 
-`fleet::Controller` runs inside the operator CLI today, not as an HTTP service.
+`fleet::Controller` runs on the service or inside the legacy operator CLI.
 It serializes placement with a local file lock and stores name, host and ID in
 SQLite before/after dispatch. Scheduling prefers free CPU, then RAM, then disk.
 The host independently charges guest RAM plus overhead and verifies each start.

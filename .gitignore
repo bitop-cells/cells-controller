@@ -3,6 +3,10 @@
 *.sqlite-*
 *.db
 *.db-*
+*.key
+*.der
+*.pem
+*.pub
 .DS_Store
 .env
 .env.*
