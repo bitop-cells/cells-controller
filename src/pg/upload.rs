@@ -43,20 +43,24 @@ impl Writer {
         let Some((cid, _)) = cmd[1].split_once('@') else {
             return Ok(None);
         };
-        let found = self
+        let row = self
             .0
             .lock()
             .map_err(|_| io::Error::other("writer unavailable"))?
-            .query_opt(
-                "SELECT 1 FROM operations p JOIN assignments a ON a.id=p.cell_id AND a.host=p.host
+            .query_one(
+                "SELECT NOT pg_is_in_recovery(), EXISTS (SELECT 1 FROM operations p JOIN assignments a ON a.id=p.cell_id AND a.host=p.host
                 WHERE p.request_id=$1 AND p.actor=$2 AND p.cell_id=$3 AND p.verb='put'
-                AND p.state='ok' AND p.put_digest=$4 AND NOT pg_is_in_recovery()
+                AND p.state='ok' AND p.put_digest=$4
                 AND ($2='operator' OR EXISTS (SELECT 1 FROM ownership o
-                WHERE o.cell_id=a.id AND o.host=a.host AND o.actor=$2 AND o.released_at IS NULL))",
+                WHERE o.cell_id=a.id AND o.host=a.host AND o.actor=$2 AND o.released_at IS NULL)))",
                 &[&key, &actor, &cid, &r.digest],
             )
             .map_err(db_error)?;
-        Ok(found
-            .map(|_| json!({"id":cid,"request_id":key,"offset":r.offset,"complete":r.complete})))
+        if !row.get::<_, bool>(0) {
+            return Err(io::Error::other("primary unavailable"));
+        }
+        Ok(row
+            .get::<_, bool>(1)
+            .then(|| json!({"id":cid,"request_id":key,"offset":r.offset,"complete":r.complete})))
     }
 }

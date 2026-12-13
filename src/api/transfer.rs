@@ -1,11 +1,11 @@
 //! Map the authenticated HTTPS body to an existing, generation-fenced guest transfer.
 use super::{Role, valid_id};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use cells_controller::pg::TRANSFER_CHUNK as CHUNK;
 use serde::Deserialize;
 use serde_json::Value;
 
 const MAX: u64 = 8 * 1024 * 1024;
-use cells_controller::pg::TRANSFER_CHUNK as CHUNK;
 
 pub(super) fn body_limit(role: &Role, method: &str, path: &str) -> usize {
     if method == "POST"
