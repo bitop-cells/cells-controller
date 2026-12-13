@@ -4,7 +4,7 @@ Stage 1 is a local, single-user simulation library backed by SQLite. It has
 no HTTP listener, credentials, background workers, or access to live hosts.
 Check out [cells-core](https://github.com/bitop-cells/cells-core) alongside it
 and run `cargo test --locked`. The [CLI](https://github.com/bitop-cells/cells-cli)
-provides the `cells sim` command.
+provides the `cells-ctl sim` command.
 
 ## Reservations and deletion
 
