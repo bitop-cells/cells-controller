@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+case "${1:-full}" in fast|full) ;; *) echo 'usage: ./check [fast|full]' >&2; exit 2 ;; esac
+for dep in cells-core; do
+  [[ -f "../$dep/Cargo.toml" ]] || { echo "Missing sibling ../$dep" >&2; exit 1; }
+done
+cargo fmt --check
+cargo test --locked --quiet
+[[ ${1:-full} == full ]] || exit 0
+cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --quiet --all-features
+python3 -B tests/test_roster.py
+# Prefer PATH. Resolve an already installed server without downloading anything.
+if ! command -v initdb >/dev/null; then
+  if command -v pg_config >/dev/null; then
+    export PATH="$(pg_config --bindir):$PATH"
+  elif command -v nix >/dev/null && pg=$(nix --offline eval --raw nixpkgs#postgresql_17.outPath 2>/dev/null); then
+    export PATH="$pg/bin:$PATH"
+  fi
+fi
+for tool in initdb pg_ctl; do
+  command -v "$tool" >/dev/null || { echo "Add PostgreSQL bin to PATH for the isolated database test" >&2; exit 1; }
+done
+cargo test --locked --features pg --lib isolated_postgres_quota_recovery -- --ignored

@@ -205,3 +205,71 @@ fn one_slot_cannot_be_reserved_twice() {
     );
     assert_eq!(objects(&db).len(), 5);
 }
+
+// Bounded model check against real SQLite transitions. Each trace starts from
+// the same allocation. A failure prints the entire replayable action prefix.
+#[test]
+fn short_traces_conserve_capacity_and_never_extend_a_lease() {
+    use Action::*;
+    use State::*;
+    for mut trace in 0..4_u32.pow(3) {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("trace.db");
+        let now = Clock::new(100);
+        let clock = || now.get();
+        let mut sim = Simulator::init(&db, &fleet(), clock).unwrap();
+        let initial = sim.create("same", spec()).unwrap();
+        let (mut state, mut generation) = (Running, 1);
+        let mut steps = Vec::new();
+        for _ in 0..3 {
+            let action = [Some(Stop), Some(Start), Some(Delete), None][trace as usize % 4];
+            trace /= 4;
+            steps.push(action);
+            if let Some(op) = action {
+                let result = sim.change(&initial.id, generation, op);
+                match (op, state) {
+                    (Stop, Running | Stopped) => {
+                        result.unwrap();
+                        state = Stopped;
+                    }
+                    (Start, Stopped) => {
+                        result.unwrap();
+                        state = Running;
+                        generation += 1;
+                    }
+                    (Delete, _) => {
+                        result.unwrap();
+                        state = Deleted;
+                    }
+                    _ => assert!(matches!(result, Err(Error::State)), "{steps:?}"),
+                }
+            } else {
+                drop(sim);
+                now.set(now.get() + 1);
+                sim = Simulator::open(&db, clock).unwrap();
+            }
+            let cell = sim.create("same", spec()).unwrap();
+            assert_eq!(
+                (&cell.id, cell.expires_at, cell.state, cell.generation),
+                (&initial.id, initial.expires_at, state, generation),
+                "{steps:?}"
+            );
+            let budget = initial.spec.resources;
+            let held = match state {
+                Running => budget,
+                Stopped => Resources {
+                    scratch_gib: budget.scratch_gib,
+                    ..Resources::default()
+                },
+                Deleted => Resources::default(),
+                Deleting => unreachable!(),
+            };
+            assert_eq!(cell.reserved, held, "{steps:?}");
+            assert_eq!(
+                sim.capacity().unwrap()[0].available,
+                budget.checked_sub(held).unwrap(),
+                "{steps:?}"
+            );
+        }
+    }
+}
