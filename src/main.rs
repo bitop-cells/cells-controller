@@ -28,6 +28,9 @@ struct Hub {
     state: PathBuf,
     pins: Vec<Vec<u8>>,
     operator: Vec<u8>,
+    sites: Option<cells_controller::sites::Sites>,
+    #[cfg(feature = "pg")]
+    writer: Option<cells_controller::pg::Writer>,
 }
 
 fn fail(msg: &str) -> io::Error {
@@ -57,7 +60,15 @@ impl Hub {
             }
             pins.push(cert)
         }
+        let sites = env::var_os("CELLS_SITES")
+            .map(|path| cells_controller::sites::Sites::parse(&fs::read_to_string(path)?, &hosts))
+            .transpose()?;
         Ok(Self {
+            sites,
+            #[cfg(feature = "pg")]
+            writer: env::var_os("CELLS_PG_DIR")
+                .map(|path| cells_controller::pg::Writer::acquire(Path::new(&path)))
+                .transpose()?,
             hosts,
             sessions: Mutex::new(HashMap::new()),
             state,
@@ -85,6 +96,16 @@ impl Hub {
             .map_err(|_| missing(alias))??;
         if let Some(obj) = result.as_object_mut() {
             obj.insert("host".into(), json!(alias));
+            if args == ["inspect"] {
+                obj.insert(
+                    "site".into(),
+                    self.sites
+                        .as_ref()
+                        .and_then(|sites| sites.get(alias))
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                );
+            }
         }
         Ok(result)
     }
@@ -102,7 +123,17 @@ impl Hub {
         };
         #[cfg(feature = "pg")]
         let reply = if let Some(path) = env::var_os("CELLS_PG_DIR") {
-            cells_controller::pg::operate(Path::new(&path), &args, pin.as_deref(), &router)
+            self.writer
+                .as_ref()
+                .ok_or_else(|| fail("missing writer guard"))?
+                .check();
+            cells_controller::pg::operate(
+                Path::new(&path),
+                &args,
+                pin.as_deref(),
+                &router,
+                self.sites.as_ref(),
+            )
         } else {
             router.execute(&args, pin.as_deref())
         };
@@ -202,7 +233,7 @@ fn main() -> io::Result<()> {
         if env::args().nth(1).as_deref() == Some("ready") {
             return cells_controller::pg::ready(dir);
         }
-        cells_controller::pg::Ledger::initialize(dir)?;
+        // The lifetime writer lock is acquired before opening the ledger.
     }
     #[cfg(not(feature = "pg"))]
     if env::var_os("CELLS_PG_DIR").is_some() {
