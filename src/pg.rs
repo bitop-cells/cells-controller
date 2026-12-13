@@ -295,25 +295,9 @@ pub fn operate(
         .execute(&forward, explicit),
         Err(e) => Err(json!({"error":e})),
     };
-    // Only release a service quota immediately on definitive pre-dispatch
-    // rejection. A transport error with the same message is wrapped with a host.
-    if principal.0 != "operator"
+    let release = principal.0 != "operator"
         && matches!(verb, "run" | "create")
-        && let Err(e) = &result
-        && e.get("host").is_none()
-        && matches!(
-            e["error"].as_str(),
-            Some(
-                "name in use"
-                    | "no_eligible_hosts"
-                    | "no enrolled host matches placement filters"
-                    | "host not in fleet"
-            )
-        )
-    {
-        db.execute("UPDATE ownership SET released_at=clock_timestamp() WHERE request_id=$1 AND cell_id IS NULL",&[&token])
-            .map_err(|_|json!({"error":"unconfirmed quota","request_id":token}))?;
-    }
+        && result.as_ref().is_err_and(crate::rejection::no_allocation);
     let reply = match &mut result {
         Ok(v) | Err(v) => v,
     };
@@ -331,8 +315,137 @@ pub fn operate(
         reply["request_id"] = json!(token)
     }
     let status = if result.is_ok() { "ok" } else { "unconfirmed" };
-    if db.execute("UPDATE operations SET host=$2,cell_id=$3,state=$4,finished_at=clock_timestamp() WHERE request_id=$1",&[&token,&host,&cell,&status]).ok()!=Some(1){
-        return Err(json!({"error":"outcome unconfirmed","request_id":token}))
-    }
+    finish(
+        &mut db,
+        token,
+        host.as_deref(),
+        cell.as_deref(),
+        status,
+        release,
+    )?;
     result
+}
+
+// Commit the terminal operation summary and any refused allocation together.
+// A failed transaction retains the original intent and its quota reservation.
+fn finish(
+    db: &mut Client,
+    token: &str,
+    host: Option<&str>,
+    cell: Option<&str>,
+    status: &str,
+    release: bool,
+) -> Result<(), Value> {
+    let uncertain = |_: postgres::Error| json!({"error":"outcome unconfirmed","request_id":token});
+    let mut tx = db.transaction().map_err(uncertain)?;
+    if tx.execute("UPDATE operations SET host=$2,cell_id=$3,state=$4,finished_at=clock_timestamp() WHERE request_id=$1",
+        &[&token,&host,&cell,&status]).map_err(uncertain)? != 1 {
+        return Err(json!({"error":"outcome unconfirmed","request_id":token}));
+    }
+    if release {
+        tx.execute("UPDATE ownership SET released_at=clock_timestamp() WHERE request_id=$1 AND cell_id IS NULL",
+            &[&token]).map_err(uncertain)?;
+    }
+    tx.commit().map_err(uncertain)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    #[ignore = "requires local initdb and pg_ctl on PATH"]
+    fn isolated_postgres_quota_recovery() {
+        let tmp = tempfile::Builder::new()
+            .prefix("cells-pg-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let dir = tmp.path();
+        let data = dir.join("data");
+        assert!(
+            Command::new("initdb")
+                .args(["-A", "trust", "-U", "cells", "--no-locale", "-D"])
+                .arg(&data)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let opts = format!("-h '' -k {}", dir.display());
+        assert!(
+            Command::new("pg_ctl")
+                .arg("-D")
+                .arg(&data)
+                .arg("-l")
+                .arg(dir.join("log"))
+                .args(["-o", &opts, "-w", "start"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        struct Stop(std::path::PathBuf);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                let _ = Command::new("pg_ctl")
+                    .arg("-D")
+                    .arg(&self.0)
+                    .args(["-m", "fast", "-w", "stop"])
+                    .output();
+            }
+        }
+        let _server = Stop(data);
+        let mut db = postgres::Config::new()
+            .host_path(dir)
+            .user("cells")
+            .dbname("postgres")
+            .connect(postgres::NoTls)
+            .unwrap();
+        db.batch_execute(include_str!("ledger.sql")).unwrap();
+        let actor = "alice";
+        let rejected = "1".repeat(32);
+        let lost = "2".repeat(32);
+        let blocked = "3".repeat(32);
+        claim(&mut db, &rejected, actor, 1, "run", None, None).unwrap();
+        let refusal =
+            json!({"host":"worker","admission_refused":true,"error":"insufficient host capacity"});
+        finish(
+            &mut db,
+            &rejected,
+            Some("worker"),
+            None,
+            "unconfirmed",
+            crate::rejection::no_allocation(&refusal),
+        )
+        .unwrap();
+        assert!(claim(&mut db, &rejected, actor, 1, "run", None, None).is_err());
+        claim(&mut db, &lost, actor, 1, "run", None, None).unwrap();
+        let timeout = json!({"host":"worker","error":"host disconnected or outcome unknown"});
+        finish(
+            &mut db,
+            &lost,
+            Some("worker"),
+            None,
+            "unconfirmed",
+            crate::rejection::no_allocation(&timeout),
+        )
+        .unwrap();
+        assert_eq!(
+            claim(&mut db, &blocked, actor, 1, "run", None, None).unwrap_err()["error"],
+            "quota exceeded"
+        );
+        let row = db
+            .query_one(
+                "SELECT actor,request_id FROM ownership WHERE released_at IS NULL",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(row.get::<_, String>(0), actor);
+        assert_eq!(row.get::<_, String>(1), lost);
+        assert_eq!(
+            history(&mut db, 0, Some(&rejected)).unwrap()[0]["actor"],
+            actor
+        );
+    }
 }

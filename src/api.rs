@@ -20,6 +20,7 @@ type Answer = Response<Body>;
 enum Role {
     Viewer,
     Runner,
+    Manager,
     Operator,
 }
 #[derive(Clone, Deserialize)]
@@ -28,6 +29,32 @@ struct Account {
     role: Role,
     kind: String,
     quota: u16,
+}
+impl Account {
+    fn valid_for_roster(&self) -> bool {
+        matches!(self.kind.as_str(), "user" | "service")
+            && match self.role {
+                Role::Viewer => self.quota == 0,
+                Role::Runner => (1..=8).contains(&self.quota),
+                Role::Manager => self.kind == "user" && (1..=8).contains(&self.quota),
+                Role::Operator => false,
+            }
+    }
+}
+impl Role {
+    // Ownership is checked separately for runner requests. Keep new verbs opt-in.
+    fn may_mutate(&self, method: &str, path: &[&str]) -> bool {
+        match (method, path) {
+            ("POST", ["cells"] | ["cells", _, "start" | "stop"]) | ("DELETE", ["cells", _]) => {
+                matches!(self, Self::Runner | Self::Manager | Self::Operator)
+            }
+            ("POST", ["cells", _, "exec"]) => matches!(self, Self::Runner | Self::Operator),
+            ("POST", ["hosts", _, "drain" | "resume"]) => {
+                matches!(self, Self::Manager | Self::Operator)
+            }
+            _ => false,
+        }
+    }
 }
 type Roster = BTreeMap<String, Account>;
 fn roster(hub: &Hub) -> io::Result<Roster> {
@@ -39,13 +66,7 @@ fn roster(hub: &Hub) -> io::Result<Roster> {
     let mut seen = hub.pins.clone();
     seen.push(hub.operator.clone());
     for (name, acct) in &map {
-        if !cells_core::compute::label(name)
-            || name == "operator"
-            || acct.role == Role::Operator
-            || !matches!(acct.kind.as_str(), "user" | "service")
-            || acct.quota > 8
-            || (acct.role == Role::Runner && acct.quota == 0)
-        {
+        if !cells_core::compute::label(name) || name == "operator" || !acct.valid_for_roster() {
             return Err(fail("invalid account policy"));
         }
         let pin = fs::read(dir.join(format!("api-{name}.der")))?;
@@ -65,6 +86,7 @@ fn roster(hub: &Hub) -> io::Result<Roster> {
     Ok(map)
 }
 fn authenticate(hub: &Hub, map: &Roster, cert: &[u8]) -> io::Result<(String, Account)> {
+    let pins = link::PinSet::load(&hub.credentials)?;
     for (name, account) in map {
         let key = if name == "operator" {
             "operator".to_string()
@@ -72,7 +94,7 @@ fn authenticate(hub: &Hub, map: &Roster, cert: &[u8]) -> io::Result<(String, Acc
             format!("api-{name}")
         };
         let der = fs::read(hub.credentials.join(format!("{key}.der")))?;
-        if link::pinned(&hub.credentials, &key, &der, cert)? {
+        if pins.matches(&key, &der, cert) {
             return Ok((name.clone(), account.clone()));
         }
     }
@@ -106,14 +128,15 @@ fn bad() -> Answer {
 fn failed() -> Answer {
     error(503, "unavailable; reconcile before retry")
 }
-fn outcome(r: Reply) -> Answer {
+fn response_for(role: &Role, r: Reply) -> Answer {
     match r {
         Ok(v) => reply(200, v),
         Err(e) => reply(
-            if e["error"] == "quota exceeded" {
-                429
-            } else {
-                409
+            match e["error"].as_str() {
+                Some("quota exceeded") => 429,
+                Some("operation not found") if *role == Role::Manager => 404,
+                _ if *role == Role::Manager && cells_controller::rejection::precondition(&e) => 412,
+                _ => 409,
             },
             e,
         ),
@@ -166,11 +189,11 @@ fn route(
     let Ok(dir) = variable("CELLS_PG_DIR") else {
         return failed();
     };
+    let outcome = |reply| response_for(&account.role, reply);
     let principal = (actor, account.quota);
     let call = |args: &[&str]| hub.execute(args, None, principal);
     let admin = account.role == Role::Operator;
     let fleet = account.role != Role::Runner;
-    let write = account.role != Role::Viewer;
     let parts = path.split('/').collect::<Vec<_>>();
     let ["", "v1", tail @ ..] = parts.as_slice() else {
         return error(404, "unknown route");
@@ -195,7 +218,7 @@ fn route(
             }
             _ => (),
         }
-    } else if !write {
+    } else if !account.role.may_mutate(method, tail) {
         return denied();
     } else if !valid_hex(key) {
         return error(400, "Idempotency-Key must be 32 lowercase hex digits");
@@ -263,7 +286,11 @@ fn route(
         ) else {
             return bad();
         };
-        if !admin
+        if account.role == Role::Manager && !obj.contains_key("trust") {
+            // Require site metadata even if the controller has no site map.
+            command.extend(["--trust".into(), "private".into()]);
+        }
+        if account.role == Role::Runner
             && (spec.resources.vcpu > 1
                 || spec.resources.memory_mib > 1024
                 || spec.resources.scratch_gib > 4
@@ -278,8 +305,10 @@ fn route(
     }
     if let ["hosts", host, action @ ("drain" | "resume")] = tail
         && method == "POST"
-        && admin
     {
+        if !body.as_object().is_some_and(|o| o.is_empty()) || !cells_core::compute::label(host) {
+            return bad();
+        }
         return outcome(call(&["request", key, "host", action, host]));
     }
     if let ["cells", id, rest @ ..] = tail
@@ -413,18 +442,24 @@ pub(super) fn start(listener: TcpListener, hub: Arc<Hub>) -> io::Result<()> {
                 return;
             };
             let slots = Arc::new(Semaphore::new(16));
+            let listener_config = Arc::new(Mutex::new(link::HttpsListener::default()));
             while let Ok((socket, _)) = listener.accept().await {
                 let Ok(slot) = slots.clone().try_acquire_owned() else {
                     continue;
                 };
                 let hub = hub.clone();
                 let map = accounts.clone();
+                let listener_config = listener_config.clone();
                 tokio::spawn(async move {
                     let _slot = slot;
-                    let Ok(mut config) = link::server(&hub.credentials) else {
+                    let credentials = hub.credentials.clone();
+                    let Ok(Ok(config)) = tokio::task::spawn_blocking(move || {
+                        listener_config.lock().unwrap().config(&credentials)
+                    })
+                    .await
+                    else {
                         return;
                     };
-                    Arc::make_mut(&mut config).alpn_protocols = vec![b"http/1.1".to_vec()];
                     let Ok(Ok(tls)) = timeout(
                         Duration::from_secs(6),
                         tokio_rustls::TlsAcceptor::from(config).accept(socket),
@@ -437,7 +472,13 @@ pub(super) fn start(listener: TcpListener, hub: Arc<Hub>) -> io::Result<()> {
                     else {
                         return;
                     };
-                    let Ok((actor, acct)) = authenticate(&hub, &map, cert.as_ref()) else {
+                    let auth_hub = hub.clone();
+                    let cert = cert.clone();
+                    let Ok(Ok((actor, acct))) = tokio::task::spawn_blocking(move || {
+                        authenticate(&auth_hub, &map, cert.as_ref())
+                    })
+                    .await
+                    else {
                         return;
                     };
                     let service = service_fn(move |req| {
@@ -457,4 +498,84 @@ pub(super) fn start(listener: TcpListener, hub: Arc<Hub>) -> io::Result<()> {
         std::process::exit(1)
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manager_is_a_named_human_with_a_bounded_quota() {
+        let valid = |role, kind: &str, quota| {
+            Account {
+                role,
+                kind: kind.into(),
+                quota,
+            }
+            .valid_for_roster()
+        };
+        assert!(valid(Role::Manager, "user", 1));
+        assert!(valid(Role::Manager, "user", 8));
+        assert!(!valid(Role::Manager, "service", 1));
+        assert!(!valid(Role::Manager, "user", 0));
+        assert!(!valid(Role::Manager, "user", 9));
+        assert!(!valid(Role::Operator, "user", 1));
+        assert!(valid(Role::Viewer, "service", 0));
+        assert!(valid(Role::Runner, "service", 2));
+    }
+
+    #[test]
+    fn ambiguous_or_wrapped_failures_are_never_safe_to_repeat() {
+        for (body, code) in [
+            (
+                json!({"error":"request already recorded; check events"}),
+                409,
+            ),
+            (json!({"error":"stale Cell generation"}), 412),
+            (json!({"error":"operation not found"}), 404),
+            (json!({"error":"name in use","host":"worker"}), 409),
+            (json!({"error":"outcome unconfirmed"}), 409),
+            (json!({"error":"quota exceeded"}), 429),
+        ] {
+            assert_eq!(
+                response_for(&Role::Manager, Err(body.clone()))
+                    .status()
+                    .as_u16(),
+                code
+            );
+            assert_eq!(
+                response_for(&Role::Runner, Err(body)).status().as_u16(),
+                if matches!(code, 404 | 412) { 409 } else { code }
+            );
+        }
+    }
+    #[test]
+    fn permissions_are_explicit_for_every_mutation() {
+        for (method, path, runner, manager, operator) in [
+            ("POST", "cells", true, true, true),
+            ("POST", "cells/id/start", true, true, true),
+            ("POST", "cells/id/stop", true, true, true),
+            ("DELETE", "cells/id", true, true, true),
+            ("POST", "cells/id/exec", true, false, true),
+            ("POST", "hosts/h/drain", false, true, true),
+            ("POST", "hosts/h/resume", false, true, true),
+            ("DELETE", "hosts/h", false, false, false),
+            ("POST", "cells/id/clone", false, false, false),
+            ("GET", "cells/id/stop", false, false, false),
+        ] {
+            let parts = path.split('/').collect::<Vec<_>>();
+            for (role, allowed) in [
+                (Role::Viewer, false),
+                (Role::Runner, runner),
+                (Role::Manager, manager),
+                (Role::Operator, operator),
+            ] {
+                assert_eq!(
+                    role.may_mutate(method, &parts),
+                    allowed,
+                    "{role:?} {method} {path}"
+                );
+            }
+        }
+    }
 }

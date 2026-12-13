@@ -12,6 +12,15 @@ an independent SQLite scheduler against these hosts. CELLS_SITES points to
 an operator-managed JSON map from each enrolled alias to region, zone, pool,
 arch and trust labels. The roster must match exactly.
 
+To verify quota recovery and audit updates in a disposable database, put
+PostgreSQL's `initdb` and `pg_ctl` on PATH and run as an unprivileged user.
+This test uses a private Unix socket and disables TCP. It was tested with
+PostgreSQL 17.
+
+```sh
+cargo test --locked --features pg isolated_postgres_quota_recovery -- --ignored
+```
+
 Offline tooling (Python cryptography 50):
 - `deploy/roster.py CURRENT` checks current public client pins. Use
   `--issuer CA_KEY --out NEW --renew` to reissue still-valid client leaves

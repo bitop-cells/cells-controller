@@ -42,6 +42,24 @@ fn fail(msg: &str) -> io::Error {
 fn missing(alias: &str) -> Value {
     json!({"error":"host disconnected or outcome unknown","host":alias})
 }
+fn agent_reply(sequence: u64, echo: u64, verb: &str, reply: Value) -> io::Result<Reply> {
+    if echo != sequence {
+        return Err(fail("bad response sequence"));
+    }
+    if let Some(v) = reply.get("ok") {
+        Ok(Ok(v.clone()))
+    } else if reply["error"].is_string() {
+        // Derive this marker here, never trust a peer-supplied marker.
+        let refused = cells_controller::rejection::admission_refused(verb, &reply);
+        let mut error = json!({"error":reply["error"]});
+        if refused {
+            error["admission_refused"] = json!(true);
+        }
+        Ok(Err(error))
+    } else {
+        Err(fail("malformed response"))
+    }
+}
 impl Hub {
     fn load(dir: &Path, state: PathBuf) -> io::Result<Self> {
         let hosts: Vec<String> = fs::read_to_string(dir.join("fleet"))?
@@ -163,16 +181,12 @@ impl Hub {
                 })))?;
             link::send(&mut conn, &(sequence, args))?;
             let (echo, reply): (u64, Value) = link::read(&mut conn, link::MAX_FRAME)?;
-            if echo != sequence {
-                return Err(fail("bad response sequence"));
-            }
-            if let Some(v) = reply.get("ok") {
-                Ok(Ok(v.clone()))
-            } else if reply["error"].is_string() {
-                Ok(Err(reply))
-            } else {
-                Err(fail("malformed response"))
-            }
+            agent_reply(
+                sequence,
+                echo,
+                args.first().map_or("", String::as_str),
+                reply,
+            )
         };
         if exchange(&[])?.ok() != Some(json!("pong")) {
             return Err(fail("missing hello"));
@@ -305,4 +319,54 @@ fn main() -> io::Result<()> {
         api::start(listen("CELLS_API")?, hub.clone())?;
     }
     serve(listener, hub, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cells_controller::rejection::no_allocation;
+
+    #[test]
+    fn uncorrelated_or_forged_refusal_cannot_release_quota() {
+        let refusal = json!({"error":"insufficient host capacity"});
+        assert!(agent_reply(1, 2, "run", refusal).is_err());
+        let forged = json!({"error":"unknown creation outcome","admission_refused":true});
+        let error = agent_reply(1, 1, "run", forged).unwrap().unwrap_err();
+        assert!(error.get("admission_refused").is_none());
+        assert!(!no_allocation(&error));
+    }
+
+    // Use only the disposable local store, including when a PG environment exists.
+    #[cfg(not(feature = "pg"))]
+    #[test]
+    fn quota_decision_survives_routing_a_correlated_worker_reply() {
+        let hosts = ["worker".to_owned()];
+        for (reason, release) in [
+            ("insufficient host capacity", true),
+            ("host drained or under pressure", true),
+            ("name in use", true),
+            ("c-id boot failed: insufficient host capacity", false),
+            ("local agent unavailable; outcome unknown", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let send = |_: &str, args: &[&str]| {
+                if args == ["inspect"] {
+                    return Ok(
+                        json!({"host":"worker","available":cells_core::compute::POOL,
+                        "supports":["microvm"],"accepting":true}),
+                    );
+                }
+                agent_reply(7, 7, args[0], json!({"error":reason})).unwrap()
+            };
+            let router = Router {
+                dir: dir.path(),
+                hosts: &hosts,
+                send: &send,
+                legacy: None,
+            };
+            let error = router.execute(&["run", "demo"], None).unwrap_err();
+            assert_eq!(error["host"], "worker");
+            assert_eq!(no_allocation(&error), release);
+        }
+    }
 }

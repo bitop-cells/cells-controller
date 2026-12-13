@@ -158,7 +158,16 @@ impl Router<'_> {
                     &selected[0]
                 };
                 c.reserve(name, destination).map_err(error)?;
-                let reply=(self.send)(destination,args).map_err(|e|json!({"host":destination,"error":e["error"],"hint":"Check cells-ctl list before retrying."}))?;
+                let reply = (self.send)(destination, args).map_err(|e| {
+                    if e["admission_refused"] == true && matches!(args[0], "run" | "create") {
+                        json!({"host":destination,"error":e["error"],"admission_refused":true})
+                    } else {
+                        json!({
+                            "host": destination, "error": e["error"],
+                            "hint": "Check cells-ctl list before retrying."
+                        })
+                    }
+                })?;
                 let id = reply["id"]
                     .as_str()
                     .ok_or_else(|| error("unknown creation outcome"))?;
