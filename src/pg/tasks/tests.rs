@@ -4,7 +4,7 @@ pub(crate) fn test_task_history(writer: &Writer) {
     let mut g: Grant = parse(
         json!({"owner":"nick","agent":"codex","expires_at":4102444800_i64,"plan":{
             "project":"demo","runner":"builder","revision":"a".repeat(40),"sha256":"b".repeat(64),
-            "steps":["test.sh"],"artifacts":["report.txt"],"plan_sha256":"c".repeat(64)
+            "steps":["test.sh","test.sh"],"artifacts":["report.txt"],"plan_sha256":"c".repeat(64)
         }}),
     )
     .unwrap();
@@ -78,7 +78,7 @@ pub(crate) fn test_task_history(writer: &Writer) {
         )
     };
     assert_eq!(progress(0, 1, &"x".repeat(1025)), Err(Error::Invalid));
-    assert_eq!(progress(1, 1, "wrong step"), Err(Error::Invalid));
+    assert_eq!(progress(2, 1, "wrong step"), Err(Error::Invalid));
     assert_eq!(progress(0, 1, "a\0b"), Err(Error::Invalid));
     assert_eq!(progress(0, 1, &"✓".repeat(1024)).unwrap()["ok"], true);
     let first = call(member, "GET", &[&task], None, json!({})).unwrap();
@@ -107,8 +107,17 @@ pub(crate) fn test_task_history(writer: &Writer) {
         ),
         Err(Error::Unknown)
     );
+    progress(1, 0, "").unwrap();
+    let repeated = call(member, "GET", &[&task], None, json!({})).unwrap();
+    assert!(repeated.get("live_log").is_none());
+    assert_eq!(
+        repeated["events"].as_array().unwrap().len(),
+        latest["events"].as_array().unwrap().len() + 1
+    );
+    assert_eq!(progress(0, 4, "late"), Err(Error::Conflict));
+    progress(1, 1, "second run").unwrap();
     let report = json!({"task_id":task,"revision":g.plan.revision,"sha256":g.plan.sha256,"plan_sha256":g.plan.plan_sha256,
-        "cell_id":cid,"generation":1,"steps":[{"script":"test.sh","log":"done","exit_code":0}],
+        "cell_id":cid,"generation":1,"steps":[{"script":"test.sh","log":"done","exit_code":0},{"script":"test.sh","log":"again","exit_code":0}],
         "artifacts":[{"name":"report.txt","size":2,"text":"ok","sha256":hash(b"ok")}],"missing":[],
         "cleanup_verified":true,"cleanup_error":null,"failure":null});
     let body = json!({"claim_id":token,"report":report});
@@ -228,7 +237,7 @@ pub(crate) fn test_task_history(writer: &Writer) {
                 .lock()
                 .unwrap()
                 .execute(
-                    "UPDATE tasks SET deadline=now()-interval '1 second' WHERE task_id=$1",
+                    "UPDATE tasks SET deadline=now()-interval '1 second',live_log='pending' WHERE task_id=$1",
                     &[&id],
                 )
                 .unwrap();
@@ -237,6 +246,18 @@ pub(crate) fn test_task_history(writer: &Writer) {
                 Err(Error::Denied)
             );
             writer.maintain_tasks().unwrap();
+            assert!(
+                writer
+                    .0
+                    .lock()
+                    .unwrap()
+                    .query_one(
+                        "SELECT live_log IS NULL AND live_seq IS NULL FROM tasks WHERE task_id=$1",
+                        &[&id]
+                    )
+                    .unwrap()
+                    .get::<_, bool>(0)
+            );
             assert_eq!(
                 call(worker, "POST", &["claim"], None, payload.clone()).unwrap()["task"],
                 Value::Null
