@@ -122,3 +122,11 @@ background expiration when the CLI is idle. The simulated objects are rows,
 not a proof of physical teardown. Stage 2 must replace this assumption with
 independent host supervision, generation checks and observed cleanup. Do not
 use this unauthenticated library as a network service.
+
+## Mixed architectures
+
+With a configured site inventory, create, run and clone default to amd64.
+This includes host pins and pool filters. Pass `--arch arm64 --network none`
+to target an ARM worker. Placement preview uses the default architecture.
+The controller tags ARM launches after site selection. The ARM worker
+rejects untagged launches and network modes other than none.

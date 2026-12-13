@@ -41,11 +41,14 @@ pub fn select<'a>(
     pin: Option<&str>,
     sites: Option<&Sites>,
 ) -> Result<(Vec<&'a str>, Vec<String>), &'static str> {
-    let ["run" | "create", _, flags @ ..] = args else {
-        return Ok((args.to_vec(), hosts.to_vec()));
+    let split = match args {
+        ["run" | "create", _, ..] => 2,
+        ["clone", _, _, ..] => 3,
+        _ => return Ok((args.to_vec(), hosts.to_vec())),
     };
+    let (prefix, flags) = args.split_at(split);
     let mut query = BTreeMap::new();
-    let mut forward = args[..2].to_vec();
+    let mut forward = prefix.to_vec();
     for pair in flags.chunks(2) {
         let [key, val] = pair else {
             return Err("missing flag value");
@@ -63,6 +66,18 @@ pub fn select<'a>(
     }
     // Unqualified workloads must not land on a lower-trust site.
     query.entry("trust").or_insert("private");
+    // Existing projects and preview carry no architecture. Their archives
+    // can include x86-64 executables, even when the caller pins a host.
+    query.entry("arch").or_insert("amd64");
+    if query["arch"] == "arm64"
+        && flags
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|pair| pair[0] == "--network" && pair[1] != "none")
+    {
+        return Err("no enrolled host matches placement filters");
+    }
     let sites = sites.ok_or("placement inventory is not configured")?;
     let selected: Vec<_> = hosts
         .iter()
@@ -84,6 +99,39 @@ pub fn select<'a>(
 mod tests {
     use super::*;
     const SITES: &str = r#"{"east":{"region":"home","zone":"a","pool":"dev","arch":"amd64","trust":"private"},"west":{"region":"away","zone":"b","pool":"dev","arch":"amd64","trust":"private"}}"#;
+    #[test]
+    fn arm_requires_an_explicit_arch_even_if_pinned() {
+        let hosts = ["east".to_string(), "west".to_string()];
+        let mixed = SITES
+            .replacen("amd64", "arm64", 1)
+            .replacen("dev", "spark", 1);
+        let sites = Sites::parse(&mixed, &hosts).unwrap();
+        let choose = |flags: &[&str], pin| select(flags, &hosts, pin, Some(&sites)).map(|v| v.1);
+        assert!(choose(&["clone", "snap", "test"], Some("east")).is_err());
+        assert_eq!(
+            choose(&["clone", "snap", "test", "--arch", "arm64"], Some("east")).unwrap(),
+            ["east"]
+        );
+        assert!(
+            choose(
+                &["run", "test", "--arch", "arm64", "--network", "packages"],
+                None
+            )
+            .is_err()
+        );
+        for op in ["run", "create"] {
+            assert_eq!(choose(&[op, "test"], None).unwrap(), ["west"]);
+            assert!(choose(&[op, "test"], Some("east")).is_err());
+            assert!(choose(&[op, "test", "--pool", "spark"], None).is_err());
+            let args = [op, "test", "--arch", "arm64", "--network", "none"];
+            assert_eq!(choose(&args, None).unwrap(), ["east"]);
+            assert!(choose(&args, Some("west")).is_err());
+            assert_eq!(
+                select(&args, &hosts, None, Some(&sites)).unwrap().0,
+                [op, "test", "--network", "none"]
+            );
+        }
+    }
     #[test]
     fn filters_are_mandatory_and_never_reach_agent() {
         let hosts = ["east".to_string(), "west".to_string()];

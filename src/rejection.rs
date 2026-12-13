@@ -7,8 +7,14 @@ const NAME: &str = "name in use";
 const DRAINED: &str = "host drained or under pressure";
 const FULL: &str = "insufficient host capacity";
 
+const OFFLINE_ONLY: &str = "this host requires network none";
+const NEED_ARM: &str = "explicit ARM64 placement required";
+
 fn admission_error(reply: &Value) -> bool {
-    matches!(reply["error"].as_str(), Some(NAME | DRAINED | FULL))
+    matches!(
+        reply["error"].as_str(),
+        Some(NAME | DRAINED | FULL | OFFLINE_ONLY | NEED_ARM)
+    )
 }
 
 pub fn admission_refused(verb: &str, reply: &Value) -> bool {
@@ -52,7 +58,7 @@ mod tests {
 
     #[test]
     fn quota_release_requires_an_explicit_preallocation_refusal() {
-        for reason in [NAME, FULL, DRAINED] {
+        for reason in [NAME, FULL, DRAINED, OFFLINE_ONLY, NEED_ARM] {
             let mut e = json!({"host":"worker","error":reason});
             assert!(!no_allocation(&e));
             assert!(admission_refused("run", &e));

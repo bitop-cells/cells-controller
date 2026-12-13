@@ -174,8 +174,32 @@ impl Hub {
         let router = Router {
             dir: &self.state,
             hosts: &self.hosts,
-            send: &|alias, cmd| self.send(alias, cmd),
+            send: &|alias, cmd| {
+                if matches!(cmd, ["run" | "create" | "clone", ..])
+                    && self
+                        .sites
+                        .as_ref()
+                        .and_then(|s| s.get(alias))
+                        .is_some_and(|s| s["arch"] == "arm64")
+                {
+                    let mut tagged = cmd.to_vec();
+                    tagged.extend(["--arch", "arm64"]);
+                    self.send(alias, &tagged)
+                } else {
+                    self.send(alias, cmd)
+                }
+            },
             legacy: None,
+        };
+        let local = || {
+            let (forward, hosts) =
+                cells_controller::sites::select(args, &self.hosts, pin, self.sites.as_ref())
+                    .map_err(|e| json!({"error":e}))?;
+            Router {
+                hosts: &hosts,
+                ..router
+            }
+            .execute(&forward, pin)
         };
         #[cfg(feature = "pg")]
         let reply = if let Some(path) = env::var_os("CELLS_PG_DIR") {
@@ -192,10 +216,10 @@ impl Hub {
                 _principal,
             )
         } else {
-            router.execute(args, pin)
+            local()
         };
         #[cfg(not(feature = "pg"))]
-        let reply = router.execute(args, pin);
+        let reply = local();
         reply
     }
     fn agent(&self, alias: &str, mut conn: Server) -> io::Result<()> {
