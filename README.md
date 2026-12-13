@@ -1,8 +1,29 @@
 # cells-controller
 
-Planned Rust control plane. Own authenticated API operations, policy decisions,
-capacity reservations, leases and the audit trail. Do not run guest code.
+Stage 1 is a local, single-user simulation library backed by SQLite. It has
+no HTTP listener, credentials, background workers, or access to live hosts.
+Check out [cells-core](https://github.com/bitop-cells/cells-core) alongside it
+and run `cargo test --locked`. The [CLI](https://github.com/bitop-cells/cells-cli)
+provides the `cells sim` command.
 
-First test: two concurrent requests compete for the final slot. Exactly one
-succeeds; replaying its idempotency key returns the original Cell ID. An expired
-generation cannot destroy a subsequently provisioned Cell.
+## Reservations and deletion
+
+One database represents a trusted test fleet and a single idempotency scope.
+Use a new file for each simulation. Create requests serialize in an immediate
+transaction, replan against remaining capacity, and persist the request key,
+random Cell ID, original deadline and reservation together. Retrying the key
+returns the current record, including after deletion. Reusing the key for a
+different spec fails. Starts increment the generation and never extend the lease.
+
+Stop releases compute but preserves disks. Delete is terminal. The simulated
+object inventory tracks access, VM, network, root and scratch independently of
+the reservation. Delete first revokes access. An offline host or a leftover
+object keeps the state at `deleting` with the previous reservation charged.
+Only an empty inventory on a reachable host permits `deleted`. Capacity is
+derived from live reservations, not incremented on every delete request.
+
+Every operation checks expirations and retries pending cleanup. There is no
+background expiration when the CLI is idle. The simulated objects are rows,
+not a proof of physical teardown. Stage 2 must replace this assumption with
+independent host supervision, generation checks and observed cleanup. Do not
+use this unauthenticated library as a network service.

@@ -1,0 +1,18 @@
+[package]
+name = "cells-controller"
+version = "0.1.0"
+edition = "2024"
+publish = false
+repository = "https://github.com/bitop-cells/cells-controller"
+
+[dependencies]
+cells-core = { path = "../cells-core" }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
