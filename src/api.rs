@@ -1,0 +1,460 @@
+//! Private HTTPS adapter. Roles come from pinned certificates, never headers.
+//! No endpoint accepts arbitrary argv. Each connection serves a single request.
+use super::*;
+use cells_controller::pg;
+use http_body_util::{BodyExt, Full, Limited, StreamBody, combinators::UnsyncBoxBody};
+use hyper::{
+    Request, Response,
+    body::{Bytes, Frame, Incoming},
+    server::conn::http1,
+    service::service_fn,
+};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use serde::Deserialize;
+use std::{collections::BTreeMap, convert::Infallible};
+use tokio::{sync::Semaphore, time::timeout};
+type Body = UnsyncBoxBody<Bytes, Infallible>;
+type Answer = Response<Body>;
+#[derive(Clone, Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Role {
+    Viewer,
+    Runner,
+    Operator,
+}
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Account {
+    role: Role,
+    kind: String,
+    quota: u16,
+}
+type Roster = BTreeMap<String, Account>;
+fn roster(hub: &Hub) -> io::Result<Roster> {
+    let dir = &hub.credentials;
+    let mut map: Roster = serde_json::from_slice(&fs::read(dir.join("accounts.json"))?)?;
+    if map.len() > 32 {
+        return Err(fail("too many accounts"));
+    }
+    let mut seen = hub.pins.clone();
+    seen.push(hub.operator.clone());
+    for (name, acct) in &map {
+        if !cells_core::compute::label(name)
+            || name == "operator"
+            || acct.role == Role::Operator
+            || !matches!(acct.kind.as_str(), "user" | "service")
+            || acct.quota > 8
+            || (acct.role == Role::Runner && acct.quota == 0)
+        {
+            return Err(fail("invalid account policy"));
+        }
+        let pin = fs::read(dir.join(format!("api-{name}.der")))?;
+        if seen.contains(&pin) {
+            return Err(fail("duplicate role pin"));
+        }
+        seen.push(pin);
+    }
+    map.insert(
+        "operator".into(),
+        Account {
+            role: Role::Operator,
+            kind: "user".into(),
+            quota: 0,
+        },
+    );
+    Ok(map)
+}
+fn authenticate(hub: &Hub, map: &Roster, cert: &[u8]) -> io::Result<(String, Account)> {
+    for (name, account) in map {
+        let key = if name == "operator" {
+            "operator".to_string()
+        } else {
+            format!("api-{name}")
+        };
+        let der = fs::read(hub.credentials.join(format!("{key}.der")))?;
+        if link::pinned(&hub.credentials, &key, &der, cert)? {
+            return Ok((name.clone(), account.clone()));
+        }
+    }
+    Err(fail("invalid API certificate"))
+}
+fn reply(code: u16, value: Value) -> Answer {
+    Response::builder()
+        .status(code)
+        .header("content-type", "application/json")
+        .header("cache-control", "no-store")
+        .body(Full::new(Bytes::from(value.to_string())).boxed_unsync())
+        .unwrap()
+}
+fn error(code: u16, s: &str) -> Answer {
+    reply(code, json!({"error":s}))
+}
+fn valid_hex(s: &str) -> bool {
+    s.len() == 32
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+fn valid_id(s: &str) -> bool {
+    s.strip_prefix("c-").is_some_and(valid_hex)
+}
+fn denied() -> Answer {
+    error(403, "not authorized")
+}
+fn bad() -> Answer {
+    error(400, "invalid request")
+}
+fn failed() -> Answer {
+    error(503, "unavailable; reconcile before retry")
+}
+fn outcome(r: Reply) -> Answer {
+    match r {
+        Ok(v) => reply(200, v),
+        Err(e) => reply(
+            if e["error"] == "quota exceeded" {
+                429
+            } else {
+                409
+            },
+            e,
+        ),
+    }
+}
+fn stream(dir: PathBuf, mut cursor: i64) -> Answer {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, Infallible>>(8);
+    tokio::spawn(async move {
+        for _ in 0..45 {
+            if tx.is_closed() {
+                break;
+            }
+            let path = dir.clone();
+            let Ok(Ok(events)) =
+                tokio::task::spawn_blocking(move || pg::activity(&path, cursor)).await
+            else {
+                break;
+            };
+            let mut data = String::new();
+            for event in events {
+                cursor = event["cursor"].as_i64().unwrap();
+                data.push_str(&format!(
+                    "id: {cursor}\nevent: operation\ndata: {event}\n\n"
+                ));
+            }
+            if data.is_empty() {
+                data.push_str(": keepalive\n\n")
+            }
+            if tx.send(Ok(Frame::data(Bytes::from(data)))).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .header("cache-control", "no-store")
+        .body(StreamBody::new(tokio_stream::wrappers::ReceiverStream::new(rx)).boxed_unsync())
+        .unwrap()
+}
+fn route(
+    hub: &Hub,
+    actor: &str,
+    account: &Account,
+    method: &str,
+    path: &str,
+    key: &str,
+    body: Value,
+) -> Answer {
+    let Ok(dir) = variable("CELLS_PG_DIR") else {
+        return failed();
+    };
+    let principal = (actor, account.quota);
+    let call = |args: &[&str]| hub.execute(args, None, principal);
+    let admin = account.role == Role::Operator;
+    let fleet = account.role != Role::Runner;
+    let write = account.role != Role::Viewer;
+    let parts = path.split('/').collect::<Vec<_>>();
+    let ["", "v1", tail @ ..] = parts.as_slice() else {
+        return error(404, "unknown route");
+    };
+    if method == "GET" {
+        match tail {
+            ["me"] => {
+                return reply(
+                    200,
+                    json!({"principal":actor,"role":format!("{:?}",account.role).to_lowercase(),"kind":account.kind,"max_cells":if admin{None}else{Some(account.quota)}}),
+                );
+            }
+            ["hosts"] | ["overview"] | ["cells"] if fleet => {
+                return outcome(call(&[if tail[0] == "cells" { "list" } else { tail[0] }]));
+            }
+            ["operations", token] if valid_hex(token) => {
+                let r = call(&["operation", token]);
+                if !fleet && !matches!(&r,Ok(v) if v["actor"]==actor) {
+                    return denied();
+                }
+                return outcome(r);
+            }
+            _ => (),
+        }
+    } else if !write {
+        return denied();
+    } else if !valid_hex(key) {
+        return error(400, "Idempotency-Key must be 32 lowercase hex digits");
+    }
+    if matches!(tail, ["cells"]) && method == "POST" {
+        let Some(obj) = body.as_object() else {
+            return bad();
+        };
+        let Some(name) = body["name"].as_str() else {
+            return bad();
+        };
+        let start = match obj.get("start") {
+            None => false,
+            Some(Value::Bool(v)) => *v,
+            _ => return bad(),
+        };
+        let mut command = vec![
+            "request".to_string(),
+            key.into(),
+            if start { "run".into() } else { "create".into() },
+            name.into(),
+        ];
+        let mut flags = Vec::new();
+        for (k, v) in obj {
+            if matches!(k.as_str(), "name" | "start") {
+                continue;
+            }
+            if !matches!(
+                k.as_str(),
+                "class"
+                    | "cpu"
+                    | "memory"
+                    | "disk"
+                    | "ttl"
+                    | "image"
+                    | "network"
+                    | "region"
+                    | "zone"
+                    | "pool"
+                    | "arch"
+                    | "trust"
+            ) {
+                return bad();
+            }
+            let val = match v {
+                Value::String(s) => s.clone(),
+                Value::Number(n) if n.is_u64() => n.to_string(),
+                _ => return bad(),
+            };
+            if matches!(k.as_str(), "region" | "zone" | "arch" | "pool" | "trust") {
+                if !cells_core::compute::label(&val) {
+                    return bad();
+                }
+                if !admin && k == "trust" && val != "private" {
+                    return denied();
+                }
+            } else {
+                flags.extend([format!("--{k}"), val.clone()]);
+            }
+            command.extend([format!("--{k}"), val]);
+        }
+        let Ok(spec) = cells_core::compute::Launch::parse(
+            name,
+            &flags.iter().map(String::as_str).collect::<Vec<_>>(),
+        ) else {
+            return bad();
+        };
+        if !admin
+            && (spec.resources.vcpu > 1
+                || spec.resources.memory_mib > 1024
+                || spec.resources.scratch_gib > 4
+                || spec.lease_seconds > 3600
+                || spec.network != "none")
+        {
+            return denied();
+        }
+        return outcome(call(
+            &command.iter().map(String::as_str).collect::<Vec<_>>(),
+        ));
+    }
+    if let ["hosts", host, action @ ("drain" | "resume")] = tail
+        && method == "POST"
+        && admin
+    {
+        return outcome(call(&["request", key, "host", action, host]));
+    }
+    if let ["cells", id, rest @ ..] = tail
+        && valid_id(id)
+    {
+        if !fleet {
+            match pg::owns(&dir, actor, id) {
+                Ok(true) => (),
+                Ok(false) => return denied(),
+                Err(_) => return failed(),
+            }
+        }
+        let op = match (method, rest) {
+            ("GET", []) => return outcome(call(&["status", id])),
+            ("GET", ["metrics"]) => return outcome(call(&["stats", id])),
+            ("DELETE", []) => "delete",
+            ("POST", [op @ ("start" | "stop" | "exec")]) => *op,
+            _ => return error(404, "unknown route"),
+        };
+        let Some(generation) = body["generation"].as_u64() else {
+            return error(400, "generation required");
+        };
+        let reference = format!("{id}@{generation}");
+        let mut args = vec!["request", key, op, &reference];
+        if op == "exec" {
+            let Some(code) = body["command"]
+                .as_str()
+                .filter(|c| !c.is_empty() && c.len() <= 1024 && !c.contains('\0'))
+            else {
+                return bad();
+            };
+            args.push(code);
+        }
+        if body
+            .as_object()
+            .is_none_or(|o| o.len() != if op == "exec" { 2 } else { 1 })
+        {
+            return bad();
+        }
+        return outcome(call(&args));
+    }
+    denied()
+}
+async fn handle(
+    hub: Arc<Hub>,
+    actor: String,
+    account: Account,
+    request: Request<Incoming>,
+) -> Result<Answer, Infallible> {
+    let (head, body) = request.into_parts();
+    if head.uri.query().is_some()
+        || head.headers.contains_key("origin")
+        || head.headers.get_all("idempotency-key").iter().count() > 1
+    {
+        return Ok(bad());
+    }
+    if head.uri.path() == "/v1/events" && head.method == "GET" {
+        if account.role == Role::Runner {
+            return Ok(denied());
+        }
+        let cursor = match head.headers.get("last-event-id") {
+            None => 0,
+            Some(v) => match v
+                .to_str()
+                .ok()
+                .and_then(|s| s.parse::<i64>().ok())
+                .filter(|n| *n >= 0)
+            {
+                Some(n) => n,
+                None => return Ok(bad()),
+            },
+        };
+        return Ok(match variable("CELLS_PG_DIR") {
+            Ok(p) => stream(p, cursor),
+            Err(_) => failed(),
+        });
+    }
+    let Ok(Ok(bytes)) = timeout(Duration::from_secs(4), Limited::new(body, 16384).collect()).await
+    else {
+        return Ok(bad());
+    };
+    let bytes = bytes.to_bytes();
+    let obj = if bytes.is_empty() {
+        json!({})
+    } else {
+        if head.method == "GET"
+            || head
+                .headers
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split(';').next())
+                != Some("application/json")
+        {
+            return Ok(bad());
+        }
+        let Ok(obj) = serde_json::from_slice(&bytes) else {
+            return Ok(bad());
+        };
+        obj
+    };
+    Ok(tokio::task::spawn_blocking(move || {
+        let key = head
+            .headers
+            .get("idempotency-key")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        route(
+            &hub,
+            &actor,
+            &account,
+            head.method.as_str(),
+            head.uri.path(),
+            key,
+            obj,
+        )
+    })
+    .await
+    .unwrap_or_else(|_| failed()))
+}
+pub(super) fn start(listener: TcpListener, hub: Arc<Hub>) -> io::Result<()> {
+    let accounts = Arc::new(roster(&hub)?);
+    listener.set_nonblocking(true)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(20)
+        .enable_all()
+        .build()?;
+    thread::spawn(move || {
+        runtime.block_on(async move {
+            let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
+                return;
+            };
+            let slots = Arc::new(Semaphore::new(16));
+            while let Ok((socket, _)) = listener.accept().await {
+                let Ok(slot) = slots.clone().try_acquire_owned() else {
+                    continue;
+                };
+                let hub = hub.clone();
+                let map = accounts.clone();
+                tokio::spawn(async move {
+                    let _slot = slot;
+                    let Ok(mut config) = link::server(&hub.credentials) else {
+                        return;
+                    };
+                    Arc::make_mut(&mut config).alpn_protocols = vec![b"http/1.1".to_vec()];
+                    let Ok(Ok(tls)) = timeout(
+                        Duration::from_secs(6),
+                        tokio_rustls::TlsAcceptor::from(config).accept(socket),
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    let Some(cert) = tls.get_ref().1.peer_certificates().and_then(|s| s.first())
+                    else {
+                        return;
+                    };
+                    let Ok((actor, acct)) = authenticate(&hub, &map, cert.as_ref()) else {
+                        return;
+                    };
+                    let service = service_fn(move |req| {
+                        handle(hub.clone(), actor.clone(), acct.clone(), req)
+                    });
+                    let connection = http1::Builder::new()
+                        .keep_alive(false)
+                        .max_headers(32)
+                        .max_buf_size(32768)
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(Duration::from_secs(5))
+                        .serve_connection(TokioIo::new(tls), service);
+                    let _ = timeout(Duration::from_secs(115), connection).await;
+                });
+            }
+        });
+        std::process::exit(1)
+    });
+    Ok(())
+}

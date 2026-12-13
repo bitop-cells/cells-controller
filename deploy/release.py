@@ -51,7 +51,7 @@ def verify(public, release, binaries):
         raise ValueError("unexpected deployment target")
     if binaries:
         for name, expected in manifest["sha256"].items():
-            if name not in ("cells-agent", "cells-link", "cells-controller") or digest(binaries / name) != expected:
+            if name not in ("cells-agent", "cells-link", "cells-controller", "initrd.gz") or digest(binaries / name) != expected:
                 raise ValueError("binary checksum mismatch")
     return manifest["image"]
 
@@ -65,6 +65,8 @@ def sign(args):
         components[name] = rev
     manifest = {"image": args.image, "platform": "linux/amd64", "commits": components,
                 "sha256": {n: digest(args.bin / n) for n in ("cells-controller", "cells-link", "cells-agent")}}
+    if (args.bin / "initrd.gz").is_file():
+        manifest["sha256"]["initrd.gz"] = digest(args.bin / "initrd.gz")
     signatures = {}
     for label, cls in algorithms.items():
         filename = args.keys / (label + ".key")

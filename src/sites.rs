@@ -58,9 +58,11 @@ pub fn select<'a>(
             forward.extend_from_slice(pair)
         }
     }
-    if query.is_empty() {
+    if sites.is_none() && query.is_empty() {
         return Ok((forward, hosts.to_vec()));
     }
+    // Unqualified workloads must not land on a lower-trust site.
+    query.entry("trust").or_insert("private");
     let sites = sites.ok_or("placement inventory is not configured")?;
     let selected: Vec<_> = hosts
         .iter()

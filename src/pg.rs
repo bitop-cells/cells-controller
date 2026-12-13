@@ -132,9 +132,56 @@ impl Ledger {
             )
             .map_err(db_error)?;
         }
+        tx.execute("UPDATE ownership SET released_at=clock_timestamp() WHERE host=$1 AND cell_id IS NOT NULL AND released_at IS NULL AND NOT EXISTS (SELECT FROM assignments a WHERE a.id=ownership.cell_id)",&[&host]).map_err(db_error)?;
         tx.commit().map_err(db_error)
     }
 }
+pub fn owns(dir: &Path, actor: &str, cell: &str) -> io::Result<bool> {
+    Ok(connect(dir)?.query_one("SELECT EXISTS(SELECT FROM ownership WHERE actor=$1 AND cell_id=$2 AND released_at IS NULL)",&[&actor,&cell]).map_err(db_error)?.get(0))
+}
+pub fn activity(dir: &Path, cursor: i64) -> io::Result<Vec<Value>> {
+    let rows=connect(dir)?.query("SELECT cursor,extract(epoch from recorded_at)::bigint,request_id,actor,verb,host,cell_id,state FROM activity WHERE cursor>$1 ORDER BY cursor LIMIT 100",&[&cursor]).map_err(db_error)?;
+    Ok(rows.iter().map(|r|json!({"cursor":r.get::<_,i64>(0),"at":r.get::<_,i64>(1),"request_id":r.get::<_,String>(2),"actor":r.get::<_,String>(3),"verb":r.get::<_,String>(4),"host":r.get::<_,Option<String>>(5),"id":r.get::<_,Option<String>>(6),"state":r.get::<_,String>(7)})).collect())
+}
+fn claim(
+    db: &mut Client,
+    token: &str,
+    actor: &str,
+    quota: u16,
+    verb: &str,
+    target: Option<&str>,
+    cid: Option<&str>,
+) -> Result<(), Value> {
+    let failure =
+        |_: postgres::Error| json!({"error":"unable to record intent","request_id":token});
+    let mut tx = db.transaction().map_err(failure)?;
+    let inserted=tx.execute("INSERT INTO operations(request_id,verb,host,cell_id,state,actor) VALUES ($1,$2,$3,$4,'dispatched',$5) ON CONFLICT DO NOTHING",&[&token,&verb,&target,&cid,&actor]).map_err(failure)?;
+    if inserted != 1 {
+        return Err(json!({"error":"request already recorded; check events","request_id":token}));
+    }
+    if actor != "operator" && matches!(verb, "create" | "run") {
+        // The audit trigger holds a transaction lock through this count and insert.
+        let used: i64 = tx
+            .query_one(
+                "SELECT count(*) FROM ownership WHERE actor=$1 AND released_at IS NULL",
+                &[&actor],
+            )
+            .map_err(failure)?
+            .get(0);
+        if used >= i64::from(quota) {
+            tx.execute("UPDATE operations SET state='unconfirmed',finished_at=clock_timestamp() WHERE request_id=$1",&[&token]).map_err(failure)?;
+            tx.commit().map_err(failure)?;
+            return Err(json!({"error":"quota exceeded","request_id":token}));
+        }
+        tx.execute(
+            "INSERT INTO ownership(request_id,actor) VALUES ($1,$2)",
+            &[&token, &actor],
+        )
+        .map_err(failure)?;
+    }
+    tx.commit().map_err(failure)
+}
+
 fn id(s: &str) -> bool {
     s.len() == 32
         && s.bytes()
@@ -153,7 +200,7 @@ fn history(client: &mut Client, after: i64, token: Option<&str>) -> io::Result<V
     let rows = client
         .query(
             "SELECT seq,request_id,verb,host,cell_id,state,extract(epoch from started_at)::bigint,
-         extract(epoch from finished_at)::bigint FROM operations
+         extract(epoch from finished_at)::bigint,actor FROM operations
          WHERE seq>$1 AND ($2::text IS NULL OR request_id=$2) ORDER BY seq LIMIT 100",
             &[&after, &token],
         )
@@ -161,7 +208,7 @@ fn history(client: &mut Client, after: i64, token: Option<&str>) -> io::Result<V
     Ok(Value::Array(rows.iter().map(|r|json!({
         "seq":r.get::<_,i64>(0),"request_id":r.get::<_,String>(1),"verb":r.get::<_,String>(2),
         "host":r.get::<_,Option<String>>(3),"id":r.get::<_,Option<String>>(4),"state":r.get::<_,String>(5),
-        "started_at":r.get::<_,i64>(6),"finished_at":r.get::<_,Option<i64>>(7)
+        "actor":r.get::<_,String>(8),"started_at":r.get::<_,i64>(6),"finished_at":r.get::<_,Option<i64>>(7)
     })).collect()))
 }
 /// Persist intent before dispatch. Never re-execute a previously seen key;
@@ -172,6 +219,7 @@ pub fn operate(
     explicit: Option<&str>,
     router: &crate::router::Router<'_>,
     sites: Option<&crate::sites::Sites>,
+    principal: (&str, u16),
 ) -> Result<Value, Value> {
     let unavailable = |_: io::Error| json!({"error":"database unavailable; verify outcome"});
     if let ["operation", key] = args {
@@ -226,7 +274,7 @@ pub fn operate(
     let verb = match command {
         [
             op @ ("create" | "run" | "exec" | "fetch" | "start" | "stop" | "delete" | "snapshot"
-            | "clone"),
+            | "clone" | "put" | "get" | "tty"),
             ..,
         ] => *op,
         ["host", op @ ("drain" | "resume"), _] => *op,
@@ -238,10 +286,7 @@ pub fn operate(
         .get(1)
         .map(|s| s.split_once('@').map_or(*s, |(id, _)| id))
         .filter(|s| cell_id(s));
-    let inserted=db.execute("INSERT INTO operations(request_id,verb,host,cell_id,state) VALUES ($1,$2,$3,$4,'dispatched') ON CONFLICT DO NOTHING",&[&token,&verb,&target,&cid]).map_err(|_|json!({"error":"unable to record intent"}))?;
-    if inserted != 1 {
-        return Err(json!({"error":"request already recorded; check events","request_id":token}));
-    }
+    claim(&mut db, token, principal.0, principal.1, verb, target, cid)?;
     let mut result = match crate::sites::select(command, router.hosts, explicit, sites) {
         Ok((forward, hosts)) => crate::router::Router {
             hosts: &hosts,
@@ -250,6 +295,25 @@ pub fn operate(
         .execute(&forward, explicit),
         Err(e) => Err(json!({"error":e})),
     };
+    // Only release a service quota immediately on definitive pre-dispatch
+    // rejection. A transport error with the same message is wrapped with a host.
+    if principal.0 != "operator"
+        && matches!(verb, "run" | "create")
+        && let Err(e) = &result
+        && e.get("host").is_none()
+        && matches!(
+            e["error"].as_str(),
+            Some(
+                "name in use"
+                    | "no_eligible_hosts"
+                    | "no enrolled host matches placement filters"
+                    | "host not in fleet"
+            )
+        )
+    {
+        db.execute("UPDATE ownership SET released_at=clock_timestamp() WHERE request_id=$1 AND cell_id IS NULL",&[&token])
+            .map_err(|_|json!({"error":"unconfirmed quota","request_id":token}))?;
+    }
     let reply = match &mut result {
         Ok(v) | Err(v) => v,
     };

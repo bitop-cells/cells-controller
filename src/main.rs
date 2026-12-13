@@ -1,5 +1,7 @@
 //! Single-writer hybrid TLS controller. One pinned operator certificate, one
 //! distinct pinned client certificate per Host. Identities never come from JSON.
+#[cfg(feature = "pg")]
+mod api;
 use cells_controller::router::Router;
 use cells_core::link::{self, Server};
 use serde_json::{Value, json};
@@ -26,6 +28,7 @@ struct Hub {
     hosts: Vec<String>,
     sessions: Mutex<HashMap<String, SyncSender<Job>>>,
     state: PathBuf,
+    credentials: PathBuf,
     pins: Vec<Vec<u8>>,
     operator: Vec<u8>,
     sites: Option<cells_controller::sites::Sites>,
@@ -72,6 +75,7 @@ impl Hub {
             hosts,
             sessions: Mutex::new(HashMap::new()),
             state,
+            credentials: dir.into(),
             pins,
             operator,
         })
@@ -110,11 +114,15 @@ impl Hub {
         Ok(result)
     }
     fn operator(&self, mut conn: Server) -> io::Result<()> {
-        let (pin, args): (Option<String>, Vec<String>) = link::read(&mut conn, 16384)?;
+        let (pin, args): (Option<String>, Vec<String>) = link::read(&mut conn, 98304)?;
         let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-        if args.is_empty() || args.len() > 24 {
+        if args.is_empty() || args.len() > 32 {
             return Err(fail("invalid request"));
         }
+        let reply = self.execute(&args, pin.as_deref(), ("operator", 0));
+        link::send(&mut conn, &reply)
+    }
+    fn execute(&self, args: &[&str], pin: Option<&str>, _principal: (&str, u16)) -> Reply {
         let router = Router {
             dir: &self.state,
             hosts: &self.hosts,
@@ -125,21 +133,22 @@ impl Hub {
         let reply = if let Some(path) = env::var_os("CELLS_PG_DIR") {
             self.writer
                 .as_ref()
-                .ok_or_else(|| fail("missing writer guard"))?
+                .ok_or_else(|| json!({"error":"missing writer guard"}))?
                 .check();
             cells_controller::pg::operate(
                 Path::new(&path),
-                &args,
-                pin.as_deref(),
+                args,
+                pin,
                 &router,
                 self.sites.as_ref(),
+                _principal,
             )
         } else {
-            router.execute(&args, pin.as_deref())
+            router.execute(args, pin)
         };
         #[cfg(not(feature = "pg"))]
-        let reply = router.execute(&args, pin.as_deref());
-        link::send(&mut conn, &reply)
+        let reply = router.execute(args, pin);
+        reply
     }
     fn agent(&self, alias: &str, mut conn: Server) -> io::Result<()> {
         let (tx, rx) = mpsc::sync_channel::<Job>(1);
@@ -209,17 +218,53 @@ impl Hub {
         eprintln!("disconnected {alias}");
         result
     }
-    fn serve(&self, conn: Server, cert: Vec<u8>) -> io::Result<()> {
-        if cert == self.operator {
+    fn serve(&self, conn: Server, cert: Vec<u8>, gateway: bool) -> io::Result<()> {
+        if !gateway && link::pinned(&self.credentials, "operator", &self.operator, &cert)? {
             return self.operator(conn);
         }
-        let index = self
-            .pins
-            .iter()
-            .position(|p| p == &cert)
-            .ok_or_else(|| fail("certificate not enrolled"))?;
-        self.agent(&self.hosts[index], conn)
+        if !gateway
+            && env::var_os("CELLS_GATEWAY").is_some()
+            && env::var_os("CELLS_TRANSITION").is_none()
+        {
+            return Err(fail("operator only"));
+        }
+        for (name, pin) in self.hosts.iter().zip(&self.pins) {
+            if link::pinned(&self.credentials, name, pin, &cert)? {
+                return self.agent(name, conn);
+            }
+        }
+        Err(fail("certificate not enrolled for this listener"))
     }
+}
+fn listen(name: &str) -> io::Result<TcpListener> {
+    let a: SocketAddr = env::var(name)
+        .map_err(|_| fail("missing address"))?
+        .parse()
+        .map_err(|_| fail("bad address"))?;
+    if a.ip().is_unspecified() {
+        return Err(fail("explicit bind address required"));
+    }
+    TcpListener::bind(a)
+}
+fn serve(listener: TcpListener, hub: Arc<Hub>, gateway: bool) -> io::Result<()> {
+    let active = Arc::new(());
+    for socket in listener.incoming() {
+        let socket = socket?;
+        if Arc::strong_count(&active) > 32 {
+            continue;
+        }
+        let guard = active.clone();
+        let hub = hub.clone();
+        thread::spawn(move || {
+            let _guard = guard;
+            if let Ok((conn, cert)) =
+                link::server(&hub.credentials).and_then(|config| link::accept(config, socket))
+            {
+                let _ = hub.serve(conn, cert, gateway);
+            }
+        });
+    }
+    Err(fail("listener closed"))
 }
 fn variable(name: &str) -> io::Result<PathBuf> {
     env::var_os(name)
@@ -242,27 +287,22 @@ fn main() -> io::Result<()> {
     let dir = variable("CREDENTIALS_DIRECTORY")?;
     let hub = Arc::new(Hub::load(&dir, variable("STATE_DIRECTORY")?)?);
     cells_controller::store::Store::open(&hub.state)?;
-    let config = link::server(&dir)?;
-    let address: SocketAddr = env::var("CELLS_LISTEN")
-        .map_err(|_| fail("missing listen address"))?
-        .parse()
-        .map_err(|_| fail("invalid address"))?;
-    if address.ip().is_unspecified() {
-        return Err(fail("explicit bind address required"));
-    }
-    let listener = TcpListener::bind(address)?;
-    for socket in listener.incoming() {
-        let Ok(socket) = socket else { continue };
-        if Arc::strong_count(&hub) > 32 {
-            continue;
-        }
-        let config = config.clone();
-        let hub = hub.clone();
+    link::server(&dir)?;
+    let listener = listen("CELLS_LISTEN")?;
+    if env::var_os("CELLS_GATEWAY").is_some() {
+        let gateway = listen("CELLS_GATEWAY")?;
+        let worker = hub.clone();
         thread::spawn(move || {
-            if let Ok((conn, cert)) = link::accept(config, socket) {
-                let _ = hub.serve(conn, cert);
-            }
+            let _ = serve(gateway, worker, true);
+            std::process::exit(1)
         });
     }
-    Ok(())
+    #[cfg(feature = "pg")]
+    if env::var_os("CELLS_API").is_some() {
+        if hub.writer.is_none() {
+            return Err(fail("API requires PG"));
+        }
+        api::start(listen("CELLS_API")?, hub.clone())?;
+    }
+    serve(listener, hub, false)
 }

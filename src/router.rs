@@ -129,7 +129,7 @@ impl Router<'_> {
                 }
                 json!(all)
             }
-            ["create" | "run", _, ..] | ["clone", _, _] => {
+            ["create" | "run", _, ..] | ["clone", _, _, ..] => {
                 let mut c = Controller::open(self.dir).map_err(error)?;
                 let (name, spec) = if args[0] == "clone" {
                     if explicit.is_none() {
@@ -167,7 +167,7 @@ impl Router<'_> {
             }
             [
                 cmd @ ("exec" | "status" | "start" | "stop" | "stats" | "delete" | "fetch"
-                | "snapshot"),
+                | "snapshot" | "get" | "put" | "tty"),
                 id,
                 ..,
             ] if id.starts_with("c-") => {
