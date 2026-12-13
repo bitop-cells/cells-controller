@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS ownership(
  actor text NOT NULL, cell_id text UNIQUE, host text,
  released_at timestamptz
 );
+CREATE INDEX IF NOT EXISTS ownership_active_actor ON ownership (actor) WHERE released_at IS NULL;
 CREATE OR REPLACE FUNCTION cells_audit() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  PERFORM pg_advisory_xact_lock(438496305003);

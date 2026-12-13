@@ -12,6 +12,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError, SyncSender},
     },
     thread,
@@ -19,14 +20,34 @@ use std::{
 };
 
 type Reply = Result<Value, Value>;
+struct Session {
+    tx: SyncSender<Job>,
+    waiting: Arc<AtomicBool>,
+}
+impl Session {
+    fn submit(&self, job: Job) -> Result<(), Value> {
+        // A preview may only wake an idle link. Leave the queue available
+        // for lifecycle work while a request or heartbeat is in flight.
+        let idle = self.waiting.swap(false, Ordering::AcqRel);
+        if job.advisory && !idle {
+            return Err(json!({"error":"worker busy"}));
+        }
+        self.tx
+            .try_send(job)
+            .map_err(|_| json!({"error":"host busy or disconnected"}))
+    }
+}
 struct Job {
+    advisory: bool,
     args: Vec<String>,
     reply: SyncSender<Reply>,
     until: Instant,
 }
 struct Hub {
     hosts: Vec<String>,
-    sessions: Mutex<HashMap<String, SyncSender<Job>>>,
+    sessions: Mutex<HashMap<String, Session>>,
+    #[cfg(feature = "pg")]
+    preview_gate: Mutex<()>,
     state: PathBuf,
     credentials: PathBuf,
     pins: Vec<Vec<u8>>,
@@ -92,6 +113,8 @@ impl Hub {
                 .transpose()?,
             hosts,
             sessions: Mutex::new(HashMap::new()),
+            #[cfg(feature = "pg")]
+            preview_gate: Mutex::new(()),
             state,
             credentials: dir.into(),
             pins,
@@ -99,23 +122,23 @@ impl Hub {
         })
     }
     fn send(&self, alias: &str, args: &[&str]) -> Reply {
-        let link = self
-            .sessions
+        self.dispatch(alias, args, false)
+    }
+    fn dispatch(&self, alias: &str, args: &[&str], advisory: bool) -> Reply {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.sessions
             .lock()
             .unwrap()
             .get(alias)
-            .cloned()
-            .ok_or_else(|| missing(alias))?;
-        let (reply, rx) = mpsc::sync_channel(1);
-        link.try_send(Job {
-            args: args.iter().map(|s| s.to_string()).collect(),
-            reply,
-            until: Instant::now() + Duration::from_secs(5),
-        })
-        .map_err(|_| json!({"error":"host busy or disconnected"}))?;
-        let mut result = rx
-            .recv_timeout(Duration::from_secs(95))
-            .map_err(|_| missing(alias))??;
+            .ok_or_else(|| missing(alias))?
+            .submit(Job {
+                advisory,
+                args: args.iter().map(|s| s.to_string()).collect(),
+                reply,
+                until: Instant::now() + Duration::from_secs(if advisory { 1 } else { 5 }),
+            })?;
+        let timeout = Duration::from_secs(if advisory { 6 } else { 95 });
+        let mut result = rx.recv_timeout(timeout).map_err(|_| missing(alias))??;
         if let Some(obj) = result.as_object_mut() {
             obj.insert("host".into(), json!(alias));
             if args == ["inspect"] {
@@ -171,14 +194,12 @@ impl Hub {
     fn agent(&self, alias: &str, mut conn: Server) -> io::Result<()> {
         let (tx, rx) = mpsc::sync_channel::<Job>(1);
         let mut sequence = 0u64;
-        let mut exchange = |args: &[String]| -> io::Result<Reply> {
+        let waiting = Arc::new(AtomicBool::new(false));
+        let mut exchange = |args: &[String], advisory: bool| -> io::Result<Reply> {
             sequence += 1;
-            conn.sock
-                .set_read_timeout(Some(Duration::from_secs(if args.is_empty() {
-                    5
-                } else {
-                    94
-                })))?;
+            conn.sock.set_read_timeout(Some(Duration::from_secs(
+                if args.is_empty() || advisory { 5 } else { 94 },
+            )))?;
             link::send(&mut conn, &(sequence, args))?;
             let (echo, reply): (u64, Value) = link::read(&mut conn, link::MAX_FRAME)?;
             agent_reply(
@@ -188,7 +209,7 @@ impl Hub {
                 reply,
             )
         };
-        if exchange(&[])?.ok() != Some(json!("pong")) {
+        if exchange(&[], false)?.ok() != Some(json!("pong")) {
             return Err(fail("missing hello"));
         }
         {
@@ -196,13 +217,22 @@ impl Hub {
             if sessions.contains_key(alias) {
                 return Err(fail("duplicate host session"));
             }
-            sessions.insert(alias.to_owned(), tx);
+            sessions.insert(
+                alias.to_owned(),
+                Session {
+                    tx,
+                    waiting: waiting.clone(),
+                },
+            );
         }
         eprintln!("connected {alias}: authenticated hybrid TLS 1.3");
         let started = Instant::now();
         let result = (|| {
             while started.elapsed() < Duration::from_secs(3600) {
-                match rx.recv_timeout(Duration::from_secs(5)) {
+                waiting.store(true, Ordering::Release);
+                let next = rx.recv_timeout(Duration::from_secs(5));
+                waiting.store(false, Ordering::Release);
+                match next {
                     Ok(job) => {
                         if Instant::now() > job.until {
                             let _ = job
@@ -210,7 +240,7 @@ impl Hub {
                                 .send(Err(json!({"error":"host busy; request not sent"})));
                             continue;
                         }
-                        let mut response = exchange(&job.args)?;
+                        let mut response = exchange(&job.args, job.advisory)?;
                         if job.args.first().is_some_and(|s| s == "inspect")
                             && let Ok(Value::Object(ref mut obj)) = response
                         {
@@ -219,7 +249,7 @@ impl Hub {
                         let _ = job.reply.send(response);
                     }
                     Err(RecvTimeoutError::Timeout) => {
-                        if exchange(&[])?.ok() != Some(json!("pong")) {
+                        if exchange(&[], false)?.ok() != Some(json!("pong")) {
                             return Err(fail("heartbeat failed"));
                         }
                     }
@@ -325,6 +355,29 @@ fn main() -> io::Result<()> {
 mod tests {
     use super::*;
     use cells_controller::rejection::no_allocation;
+
+    #[test]
+    fn advisory_inspect_skips_busy_workers_and_preserves_the_queue() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let session = Session {
+            tx,
+            waiting: Arc::new(AtomicBool::new(false)),
+        };
+        let job = |advisory| Job {
+            advisory,
+            args: vec!["inspect".into()],
+            reply: mpsc::sync_channel(1).0,
+            until: Instant::now(),
+        };
+        assert!(session.submit(job(true)).is_err());
+        session.submit(job(false)).unwrap();
+        assert!(!rx.recv().unwrap().advisory);
+        session.waiting.store(true, Ordering::Release);
+        session.submit(job(true)).unwrap();
+        assert!(rx.recv().unwrap().advisory);
+        assert!(session.submit(job(true)).is_err());
+        session.submit(job(false)).unwrap();
+    }
 
     #[test]
     fn uncorrelated_or_forged_refusal_cannot_release_quota() {

@@ -59,6 +59,19 @@ impl Writer {
         Ledger::initialize(dir)?;
         Ok(Self(std::sync::Mutex::new(db)))
     }
+    /// Reuse the authenticated session. Release the guard before worker I/O.
+    /// claim() still repeats the quota test under its transaction lock.
+    pub fn quota_full(&self, actor: &str, quota: u16) -> io::Result<bool> {
+        let mut db = self
+            .0
+            .try_lock()
+            .map_err(|_| io::Error::other("ledger busy"))?;
+        let row = db.query_one(COUNT_ACTIVE, &[&actor]).map_err(db_error)?;
+        if !row.get::<_, bool>(1) {
+            return Err(io::Error::other("writer unavailable"));
+        }
+        Ok(row.get::<_, i64>(0) >= i64::from(quota))
+    }
     pub fn check(&self) {
         if self
             .0
@@ -143,6 +156,9 @@ pub fn activity(dir: &Path, cursor: i64) -> io::Result<Vec<Value>> {
     let rows=connect(dir)?.query("SELECT cursor,extract(epoch from recorded_at)::bigint,request_id,actor,verb,host,cell_id,state FROM activity WHERE cursor>$1 ORDER BY cursor LIMIT 100",&[&cursor]).map_err(db_error)?;
     Ok(rows.iter().map(|r|json!({"cursor":r.get::<_,i64>(0),"at":r.get::<_,i64>(1),"request_id":r.get::<_,String>(2),"actor":r.get::<_,String>(3),"verb":r.get::<_,String>(4),"host":r.get::<_,Option<String>>(5),"id":r.get::<_,Option<String>>(6),"state":r.get::<_,String>(7)})).collect())
 }
+const COUNT_ACTIVE: &str =
+    "SELECT count(*),NOT pg_is_in_recovery() FROM ownership WHERE actor=$1 AND released_at IS NULL";
+
 fn claim(
     db: &mut Client,
     token: &str,
@@ -161,13 +177,10 @@ fn claim(
     }
     if actor != "operator" && matches!(verb, "create" | "run") {
         // The audit trigger holds a transaction lock through this count and insert.
-        let used: i64 = tx
-            .query_one(
-                "SELECT count(*) FROM ownership WHERE actor=$1 AND released_at IS NULL",
-                &[&actor],
-            )
+        let used = tx
+            .query_one(COUNT_ACTIVE, &[&actor])
             .map_err(failure)?
-            .get(0);
+            .get::<_, i64>(0);
         if used >= i64::from(quota) {
             tx.execute("UPDATE operations SET state='unconfirmed',finished_at=clock_timestamp() WHERE request_id=$1",&[&token]).map_err(failure)?;
             tx.commit().map_err(failure)?;

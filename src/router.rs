@@ -1,6 +1,10 @@
 //! The server and legacy Mac transport share a single command dispatcher.
 use crate::{fleet::choose, store::Store as Controller};
-use cells_core::{Host, Isolation, compute::Launch};
+use cells_core::{
+    Host, Isolation, Reason,
+    compute::Launch,
+    preview::{Assessment, Constraint, Decision},
+};
 use serde_json::{Value, json};
 use std::{path::Path, thread};
 type Result<T> = std::result::Result<T, Value>;
@@ -14,21 +18,28 @@ pub struct Router<'a> {
     pub send: &'a Transport<'a>,
     pub legacy: Option<&'a Transport<'a>>,
 }
+fn target(v: &Value) -> std::result::Result<Host, Constraint> {
+    let missing = Constraint::InventoryUnavailable;
+    if !v["error"].is_null() {
+        return Err(missing);
+    }
+    let supports = v["supports"].as_array().ok_or(missing)?;
+    if !supports.iter().all(Value::is_string) {
+        return Err(missing);
+    }
+    Ok(Host {
+        id: v["host"].as_str().ok_or(missing)?.into(),
+        accepting: v["accepting"].as_bool().ok_or(missing)?,
+        supports: supports
+            .iter()
+            .filter(|s| *s == "microvm")
+            .map(|_| Isolation::Microvm)
+            .collect(),
+        available: serde_json::from_value(v["available"].clone()).map_err(|_| missing)?,
+    })
+}
 fn targets(views: &[Value]) -> Vec<Host> {
-    views
-        .iter()
-        .filter_map(|v| {
-            if !v["supports"].as_array()?.iter().any(|s| s == "microvm") {
-                return None;
-            }
-            Some(Host {
-                id: v["host"].as_str()?.into(),
-                accepting: v["accepting"].as_bool()?,
-                supports: vec![Isolation::Microvm],
-                available: serde_json::from_value(v["available"].clone()).ok()?,
-            })
-        })
-        .collect()
+    views.iter().filter_map(|v| target(v).ok()).collect()
 }
 fn inventory(c: &mut Controller, host: &str, response: Value) -> Result<Vec<Value>> {
     let mut items = response
@@ -73,6 +84,61 @@ impl Router<'_> {
             })
             .collect()
     }
+    /// Never run list (which reconciles assignments), reserve a name, or disclose
+    /// worker-supplied text. A missing report cannot establish a capacity denial.
+    pub fn preview(&self, spec: &Launch, sites: Option<&crate::sites::Sites>) -> Assessment {
+        let Ok((_, private)) = crate::sites::select(
+            &["create", "preview", "--trust", "private"],
+            self.hosts,
+            None,
+            sites,
+        ) else {
+            return Assessment::blocked(Constraint::NoPrivateSite);
+        };
+        let views = self.inspect(&private);
+        let mut reasons = std::collections::BTreeSet::new();
+        let mut candidates = Vec::new();
+        for (alias, v) in private.iter().zip(views) {
+            match target(&v) {
+                Ok(h) if &h.id == alias => candidates.push(h),
+                Ok(_) => {
+                    reasons.insert(Constraint::InventoryUnavailable);
+                }
+                Err(reason) => {
+                    reasons.insert(reason);
+                }
+            }
+        }
+        let cell = crate::fleet::placement_spec(spec);
+        let Ok(plan) = cells_core::plan(&cell, &candidates) else {
+            return Assessment::unknown();
+        };
+        if plan.proposed_host.is_some() {
+            return Assessment {
+                decision: Decision::Fits,
+                reasons: vec![],
+            };
+        }
+        for reason in plan.evaluations.into_iter().flat_map(|e| e.reasons) {
+            reasons.insert(match reason {
+                Reason::InsufficientCpu => Constraint::InsufficientCpu,
+                Reason::InsufficientMemory => Constraint::InsufficientMemory,
+                Reason::InsufficientScratch => Constraint::InsufficientScratch,
+                Reason::NotAccepting => Constraint::NotAccepting,
+                Reason::UnsupportedIsolation => Constraint::UnsupportedIsolation,
+            });
+        }
+        let decision = if reasons.contains(&Constraint::InventoryUnavailable) {
+            Decision::Unknown
+        } else {
+            Decision::Blocked
+        };
+        Assessment {
+            decision,
+            reasons: reasons.into_iter().collect(),
+        }
+    }
+
     pub fn execute(&self, args: &[&str], explicit: Option<&str>) -> Result<Value> {
         let hosts = self.hosts;
         if let Some(h) = explicit {
@@ -207,5 +273,74 @@ impl Router<'_> {
             _ => return Err(error("invalid fleet operation")),
         };
         Ok(answer)
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+    use crate::sites::Sites;
+
+    fn check(memory: u32, offline: bool, trust: &str) -> Assessment {
+        let hosts = ["first".to_string(), "other".to_string()];
+        let site = |trust: &str| json!({"zone":"a","region":"west","pool":"test","arch":"amd64","trust":trust});
+        let sites = Sites::parse(
+            &json!({"first":site(trust),"other":site(if offline {"private"} else {"public"})})
+                .to_string(),
+            &hosts,
+        )
+        .unwrap();
+        let send = |host: &str, cmd: &[&str]| {
+            assert_eq!(cmd, ["inspect"]);
+            if host == "other" {
+                assert!(offline);
+                return Err(json!({"error":"sensitive worker detail"}));
+            }
+            assert_eq!(trust, "private");
+            Ok(json!({"host":host,"supports":["microvm"],"accepting":true,
+                "available":{"vcpu":1,"memory_mib":memory,"scratch_gib":1}}))
+        };
+        let router = Router {
+            hosts: &hosts,
+            dir: Path::new("/unused"),
+            send: &send,
+            legacy: None,
+        };
+        let spec = Launch::parse("preview", &["--class", "nano"]).unwrap();
+        assert_eq!(
+            router.preview(&spec, None),
+            Assessment::blocked(Constraint::NoPrivateSite)
+        );
+        router.preview(&spec, Some(&sites))
+    }
+
+    #[test]
+    fn invalid_worker_fields_are_never_a_capacity_denial() {
+        let mut row = json!({"host":"worker","supports":["microvm"],"available":cells_core::compute::POOL,"accepting":true});
+        for k in ["supports", "host", "available", "accepting"] {
+            let field = row[k].take();
+            assert_eq!(target(&row).unwrap_err(), Constraint::InventoryUnavailable);
+            row[k] = field;
+        }
+    }
+    #[test]
+    fn private_sites_and_overhead_are_mandatory() {
+        assert_eq!(
+            check(768, false, "public"),
+            Assessment::blocked(Constraint::NoPrivateSite)
+        );
+        assert_eq!(
+            check(767, false, "private"),
+            Assessment::blocked(Constraint::InsufficientMemory)
+        );
+        assert_eq!(check(768, false, "private").decision, Decision::Fits);
+    }
+    #[test]
+    fn incomplete_inventory_only_hides_a_negative_conclusion() {
+        assert_eq!(check(768, true, "private").decision, Decision::Fits);
+        assert_eq!(
+            json!(check(767, true, "private")),
+            json!({"decision":"unknown","reasons":["inventory_unavailable","insufficient_memory"]})
+        );
     }
 }

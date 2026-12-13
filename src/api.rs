@@ -2,6 +2,10 @@
 //! No endpoint accepts arbitrary argv. Each connection serves a single request.
 use super::*;
 use cells_controller::pg;
+use cells_core::{
+    compute::Launch,
+    preview::{Assessment, Constraint, Preview},
+};
 use http_body_util::{BodyExt, Full, Limited, StreamBody, combinators::UnsyncBoxBody};
 use hyper::{
     Request, Response,
@@ -177,15 +181,65 @@ fn stream(dir: PathBuf, mut cursor: i64) -> Answer {
         .body(StreamBody::new(tokio_stream::wrappers::ReceiverStream::new(rx)).boxed_unsync())
         .unwrap()
 }
+fn runner_allowed(spec: &Launch) -> bool {
+    spec.resources.vcpu <= 1
+        && spec.resources.memory_mib <= 1024
+        && spec.resources.scratch_gib <= 4
+        && spec.lease_seconds <= 3600
+        && spec.network == "none"
+}
+
+fn preview(hub: &Hub, actor: &str, account: &Account, key: Option<&str>, body: Value) -> Answer {
+    if account.role != Role::Runner {
+        return denied();
+    }
+    if key.is_some() {
+        return bad();
+    }
+    let Ok(request) = serde_json::from_value::<Preview>(body) else {
+        return bad();
+    };
+    let Ok(spec) = request.launch() else {
+        return bad();
+    };
+    if !runner_allowed(&spec) {
+        return reply(200, json!(Assessment::blocked(Constraint::RunnerPolicy)));
+    }
+    // Bound the fanout independently of the listener's normal request budget.
+    let Ok(_slot) = hub.preview_gate.try_lock() else {
+        return error(503, "preview busy");
+    };
+    let Some(writer) = hub.writer.as_ref() else {
+        return failed();
+    };
+    let result = match writer.quota_full(actor, account.quota) {
+        Err(_) => return error(503, "quota unavailable"),
+        Ok(true) => Assessment::blocked(Constraint::QuotaExceeded),
+        Ok(false) => Router {
+            dir: &hub.state,
+            hosts: &hub.hosts,
+            // Inspections are advisory. Never queue a preview for a full lifecycle timeout.
+            send: &|alias, cmd| hub.dispatch(alias, cmd, true),
+            legacy: None,
+        }
+        .preview(&spec, hub.sites.as_ref()),
+    };
+    reply(200, json!(result))
+}
+
 fn route(
     hub: &Hub,
     actor: &str,
     account: &Account,
     method: &str,
     path: &str,
-    key: &str,
+    key: Option<&str>,
     body: Value,
 ) -> Answer {
+    if method == "POST" && path == "/v1/placements/preview" {
+        return preview(hub, actor, account, key, body);
+    }
+    let key = key.unwrap_or("");
     let Ok(dir) = variable("CELLS_PG_DIR") else {
         return failed();
     };
@@ -286,17 +340,11 @@ fn route(
         ) else {
             return bad();
         };
-        if account.role == Role::Manager && !obj.contains_key("trust") {
+        if !admin && !obj.contains_key("trust") {
             // Require site metadata even if the controller has no site map.
             command.extend(["--trust".into(), "private".into()]);
         }
-        if account.role == Role::Runner
-            && (spec.resources.vcpu > 1
-                || spec.resources.memory_mib > 1024
-                || spec.resources.scratch_gib > 4
-                || spec.lease_seconds > 3600
-                || spec.network != "none")
-        {
+        if account.role == Role::Runner && !runner_allowed(&spec) {
             return denied();
         }
         return outcome(call(
@@ -413,8 +461,7 @@ async fn handle(
         let key = head
             .headers
             .get("idempotency-key")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
+            .map(|v| v.to_str().unwrap_or(""));
         route(
             &hub,
             &actor,
@@ -549,6 +596,69 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn preview_route_checks_identity_key_input_and_load_before_dispatch() {
+        let hub = Hub {
+            hosts: vec![],
+            sessions: Default::default(),
+            state: Default::default(),
+            credentials: Default::default(),
+            pins: vec![],
+            operator: vec![],
+            sites: None,
+            writer: None,
+            preview_gate: Default::default(),
+        };
+        let call = |role, key, body| {
+            route(
+                &hub,
+                "runner",
+                &Account {
+                    role,
+                    kind: "service".into(),
+                    quota: 1,
+                },
+                "POST",
+                "/v1/placements/preview",
+                key,
+                body,
+            )
+            .status()
+            .as_u16()
+        };
+        let input = json!({"class":"nano","image":"ubuntu","ttl":300});
+        for role in [Role::Viewer, Role::Manager, Role::Operator] {
+            assert_eq!(call(role, Some("key"), input.clone()), 403);
+        }
+        for key in ["", "11111111111111111111111111111111"] {
+            assert_eq!(call(Role::Runner, Some(key), input.clone()), 400);
+        }
+        let mut extra = input.clone();
+        extra["host"] = json!("bad");
+        assert_eq!(call(Role::Runner, None, extra), 400);
+        let _held = hub.preview_gate.lock().unwrap();
+        assert_eq!(call(Role::Runner, None, input), 503);
+    }
+
+    #[test]
+    fn preview_enforces_runner_bounds_before_placement() {
+        for (class, ttl, network, allowed) in [
+            ("nano", "15", "none", true),
+            ("micro", "3600", "none", true),
+            ("small", "300", "none", false),
+            ("micro", "3601", "none", false),
+            ("nano", "300", "private", false),
+            ("micro", "15", "packages", false),
+        ] {
+            let launch = Launch::parse(
+                "preview",
+                &["--class", class, "--ttl", ttl, "--network", network],
+            )
+            .unwrap();
+            assert_eq!(runner_allowed(&launch), allowed);
+        }
+    }
+
     #[test]
     fn permissions_are_explicit_for_every_mutation() {
         for (method, path, runner, manager, operator) in [

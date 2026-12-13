@@ -104,15 +104,18 @@ impl Controller {
         Ok(())
     }
 }
-/// Spread first by free CPU, then memory, then disk; preserve configured order on ties.
-pub fn choose<'a>(spec: &Launch, hosts: &'a [Host]) -> Option<&'a str> {
-    spec.validate().ok()?;
-    let cell = CellSpec {
+pub(crate) fn placement_spec(spec: &Launch) -> CellSpec {
+    CellSpec {
         name: spec.name.clone(),
         isolation: Isolation::Microvm,
         resources: spec.cost(),
         lease_seconds: spec.lease_seconds,
-    };
+    }
+}
+/// Spread first by free CPU, then memory, then disk; preserve configured order on ties.
+pub fn choose<'a>(spec: &Launch, hosts: &'a [Host]) -> Option<&'a str> {
+    spec.validate().ok()?;
+    let cell = placement_spec(spec);
     let report = plan(&cell, hosts).ok()?;
     hosts
         .iter()
