@@ -67,6 +67,10 @@ def sign(args):
                 "sha256": {n: digest(args.bin / n) for n in ("cells-controller", "cells-link", "cells-agent")}}
     if (args.bin / "initrd.gz").is_file():
         manifest["sha256"]["initrd.gz"] = digest(args.bin / "initrd.gz")
+        if getattr(args, "guest", None):
+            if not re.fullmatch(r"[0-9a-f]{40}", args.guest):
+                raise ValueError("full guest revision required")
+            manifest["commits"]["guest"] = args.guest
     signatures = {}
     for label, cls in algorithms.items():
         filename = args.keys / (label + ".key")
@@ -92,6 +96,7 @@ if __name__ == "__main__":
         s.add_argument(f, type=Path)
     for f in ["image", "core", "controller", "agent", "runtime"]:
         s.add_argument("--" + f, required=True)
+    s.add_argument("--guest", help="separate guest-only update to the signed initrd")
     v = commands.add_parser("verify")
     v.add_argument("public", type=Path)
     v.add_argument("release", type=Path)

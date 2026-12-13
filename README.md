@@ -27,6 +27,16 @@ Offline tooling (Python cryptography 50):
   binaries to their signed SHA-256 hashes. Verify the emitted registry
   digest against the actual deployment. Pin the public keys separately.
 
+## Separate listeners
+
+CELLS_LISTEN is the operator protocol. Set CELLS_GATEWAY to a separate
+address:port for worker-only ingress. Leave CELLS_TRANSITION unset; when a
+gateway is configured hosts cannot authenticate on the operator port. The
+optional PostgreSQL-backed CELLS_API HTTPS listener authenticates the operator
+and API-specific user/service pins. See [API v1](https://github.com/bitop-cells/cells-docs/blob/main/API.md)
+and [enrollment](https://github.com/bitop-cells/cells-docs/blob/main/ENROLLMENT.md)
+for the roles, bounded certificate calendar and isolated rotation drill.
+
 ## Standalone single-writer service
 
 The Rust binary uses the shared router with persistent [hybrid TLS 1.3](https://github.com/bitop-cells/cells-docs/blob/main/CONTROL-PLANE.md)
