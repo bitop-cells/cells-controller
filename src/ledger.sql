@@ -18,6 +18,8 @@ CREATE TABLE IF NOT EXISTS operations (
 -- One immutable event per transition. Serialize sequence allocation through
 -- commit so readers never skip a slower transaction with a smaller cursor.
 ALTER TABLE operations ADD COLUMN IF NOT EXISTS actor text NOT NULL DEFAULT 'operator';
+-- Only validated HTTPS uploads have a receipt. Legacy rows remain ineligible.
+ALTER TABLE operations ADD COLUMN IF NOT EXISTS put_digest bytea;
 CREATE TABLE IF NOT EXISTS activity (
  cursor bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
  recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),

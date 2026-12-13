@@ -63,7 +63,7 @@ impl Role {
             ("POST", ["cells"] | ["cells", _, "start" | "stop"]) | ("DELETE", ["cells", _]) => {
                 matches!(self, Self::Runner | Self::Manager | Self::Operator)
             }
-            ("POST", ["cells", _, "exec" | "put" | "get"]) => {
+            ("POST", ["cells", _, "exec" | "put" | "put-receipt" | "get"]) => {
                 matches!(self, Self::Runner | Self::Operator)
             }
             ("POST", ["hosts", _, "drain" | "resume"]) => {
@@ -380,14 +380,22 @@ fn route(
     if let ["cells", id, rest @ ..] = tail
         && valid_id(id)
     {
-        if let ("POST", [op @ ("put" | "get")]) = (method, rest) {
-            let Some(command) = transfer::command(op, id, body) else {
+        if let ("POST", [op @ ("put" | "put-receipt" | "get")]) = (method, rest) {
+            let verb = if *op == "put-receipt" { "put" } else { op };
+            let Some(command) = transfer::command(verb, id, body) else {
                 return bad();
             };
             let Some(writer) = &hub.writer else {
                 return failed();
             };
             let args = command.iter().map(String::as_str).collect::<Vec<_>>();
+            if *op == "put-receipt" {
+                return match writer.put_receipt(actor, key, &args) {
+                    Ok(Some(v)) => outcome(Ok(v)),
+                    Ok(None) => denied(),
+                    Err(_) => failed(),
+                };
+            }
             // The writer enforces active ownership and resolves the host together.
             return match writer.transfer(actor, key, &args, |host, cmd| {
                 if !hub.hosts.iter().any(|h| h == host) {
@@ -771,6 +779,7 @@ mod tests {
             ("DELETE", "cells/id", true, true, true),
             ("POST", "cells/id/exec", true, false, true),
             ("POST", "cells/id/put", true, false, true),
+            ("POST", "cells/id/put-receipt", true, false, true),
             ("POST", "cells/id/get", true, false, true),
             ("GET", "cells/id/get", false, false, false),
             ("POST", "hosts/h/drain", false, true, true),

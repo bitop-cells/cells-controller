@@ -5,14 +5,17 @@ use serde::Deserialize;
 use serde_json::Value;
 
 const MAX: u64 = 8 * 1024 * 1024;
-const CHUNK: usize = 49152;
+use cells_controller::pg::TRANSFER_CHUNK as CHUNK;
 
 pub(super) fn body_limit(role: &Role, method: &str, path: &str) -> usize {
     if method == "POST"
         && matches!(role, Role::Runner | Role::Operator)
         && path
             .strip_prefix("/v1/cells/")
-            .and_then(|s| s.strip_suffix("/put"))
+            .and_then(|s| {
+                s.strip_suffix("/put")
+                    .or_else(|| s.strip_suffix("/put-receipt"))
+            })
             .is_some_and(valid_id)
     {
         66 * 1024
@@ -130,5 +133,8 @@ mod tests {
         assert_eq!(body_limit(&Role::Runner, "POST", &path), 66 * 1024);
         assert_eq!(body_limit(&Role::Runner, "POST", "/v1/cells"), 16384);
         assert_eq!(body_limit(&Role::Manager, "POST", &path), 16384);
+        let lookup = format!("{path}-receipt");
+        assert_eq!(body_limit(&Role::Runner, "POST", &lookup), 66 * 1024);
+        assert_eq!(body_limit(&Role::Manager, "POST", &lookup), 16384);
     }
 }

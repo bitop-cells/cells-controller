@@ -1,6 +1,8 @@
 //! PostgreSQL storage for the single-writer service. Connections use
 //! verified server names and the dedicated CNPG CA. No URI in argv or logs.
 pub mod tasks;
+mod upload;
+pub const TRANSFER_CHUNK: usize = 49152;
 use postgres::{Client, config::SslMode};
 use rustls::{
     ClientConfig, RootCertStore,
@@ -113,8 +115,10 @@ impl Writer {
             claim(&mut db, key, actor, 0, verb, Some(&host), Some(cid))?;
             host
         };
+        let receipt = upload::Receipt::for_command(key, command);
         let mut result = send(&host, command).and_then(|v| {
-            if v["id"] == cid {
+            if v["id"] == cid && (*verb != "put" || receipt.as_ref().is_some_and(|r| r.matches(&v)))
+            {
                 Ok(v)
             } else {
                 Err(json!({"error":"unconfirmed transfer"}))
@@ -122,7 +126,16 @@ impl Writer {
         });
         let status = if result.is_ok() { "ok" } else { "unconfirmed" };
         let mut db = self.0.lock().map_err(|_| unavailable())?;
-        finish(&mut db, key, Some(&host), Some(cid), status, false)?;
+        let digest = receipt.filter(|_| result.is_ok()).map(|r| r.digest);
+        finish(
+            &mut db,
+            key,
+            Some(&host),
+            Some(cid),
+            status,
+            false,
+            digest.as_deref(),
+        )?;
         let reply = match &mut result {
             Ok(v) | Err(v) => v,
         };
@@ -399,6 +412,7 @@ pub fn operate(
         cell.as_deref(),
         status,
         release,
+        None,
     )?;
     result
 }
@@ -412,11 +426,12 @@ fn finish(
     cell: Option<&str>,
     status: &str,
     release: bool,
+    put_digest: Option<&[u8]>,
 ) -> Result<(), Value> {
     let uncertain = |_: postgres::Error| json!({"error":"outcome unconfirmed","request_id":token});
     let mut tx = db.transaction().map_err(uncertain)?;
-    if tx.execute("UPDATE operations SET host=$2,cell_id=$3,state=$4,finished_at=clock_timestamp() WHERE request_id=$1",
-        &[&token,&host,&cell,&status]).map_err(uncertain)? != 1 {
+    if tx.execute("UPDATE operations SET host=$2,cell_id=$3,state=$4,put_digest=$5,finished_at=clock_timestamp() WHERE request_id=$1",
+        &[&token,&host,&cell,&status,&put_digest]).map_err(uncertain)? != 1 {
         return Err(json!({"error":"outcome unconfirmed","request_id":token}));
     }
     if release {
@@ -488,6 +503,17 @@ mod tests {
             .connect(postgres::NoTls)
             .unwrap();
         db.batch_execute(include_str!("ledger.sql")).unwrap();
+        // An RC5 operation remains in history but cannot acquire a receipt
+        // by upgrading the schema. RC5 statements still work after upgrade.
+        db.batch_execute(
+            "ALTER TABLE operations DROP COLUMN put_digest;
+            INSERT INTO operations(request_id,verb,actor,host,cell_id,state)
+            VALUES(repeat('0',32),'put','alice','worker','c-'||repeat('1',32),'ok')",
+        )
+        .unwrap();
+        db.batch_execute(include_str!("ledger.sql")).unwrap();
+        db.batch_execute(include_str!("ledger.sql")).unwrap();
+        assert_eq!(db.execute("UPDATE operations SET state='ok' WHERE request_id=repeat('0',32) AND put_digest IS NULL",&[]).unwrap(),1);
         let actor = "alice";
         let rejected = "1".repeat(32);
         let lost = "2".repeat(32);
@@ -502,6 +528,7 @@ mod tests {
             None,
             "unconfirmed",
             crate::rejection::no_allocation(&refusal),
+            None,
         )
         .unwrap();
         assert!(claim(&mut db, &rejected, actor, 1, "run", None, None).is_err());
@@ -514,6 +541,7 @@ mod tests {
             None,
             "unconfirmed",
             crate::rejection::no_allocation(&timeout),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -557,6 +585,63 @@ mod tests {
             }),
         );
         let reference = format!("{cid}@1");
+        let put = [
+            "put",
+            &reference,
+            "source.tar.gz",
+            "0",
+            "3",
+            &"a".repeat(64),
+            "YWJj",
+        ];
+        assert!(
+            writer
+                .put_receipt(actor, &"0".repeat(32), &put)
+                .unwrap()
+                .is_none()
+        );
+        let token = "a".repeat(32);
+        let lookup = |who: &str, args: &[&str]| writer.put_receipt(who, &token, args).unwrap();
+        assert!(lookup(actor, &put).is_none());
+        writer
+            .transfer(actor, &token, &put, |_, _| {
+                assert!(lookup(actor, &put).is_none());
+                Ok(json!({"id":cid,"offset":3,"complete":true}))
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lookup(actor, &put),
+            Some(json!({"id":cid,"request_id":token,"offset":3,"complete":true}))
+        );
+        assert!(lookup("bob", &put).is_none());
+        assert!(lookup("operator", &put).is_none());
+        assert!(
+            writer
+                .transfer(actor, &token, &put, |_, _| panic!())
+                .is_err()
+        );
+        for (i, changed) in [
+            (1, format!("{cid}@2").as_str()),
+            (2, "other"),
+            (3, "49152"),
+            (4, "4"),
+            (5, "b".repeat(64).as_str()),
+            (6, "YWJk"),
+        ] {
+            let mut other = put;
+            other[i] = changed;
+            assert!(lookup(actor, &other).is_none());
+        }
+        let bad = "b".repeat(32);
+        assert!(
+            writer
+                .transfer(actor, &bad, &put, |_, _| Ok(
+                    json!({"id":cid,"offset":2,"complete":true})
+                ))
+                .is_err()
+        );
+        assert!(writer.put_receipt(actor, &bad, &put).unwrap().is_none());
         let cmd = ["get", &reference, "report.txt", "0"];
         let key = "4".repeat(32);
         assert_eq!(
@@ -597,6 +682,7 @@ mod tests {
                 .unwrap(),
             None
         );
+        assert!(lookup(actor, &put).is_none());
         tasks::test_task_history(&writer);
     }
 }
