@@ -18,6 +18,12 @@ pub(crate) fn test_task_history(writer: &Writer) {
         call(member, "POST", &[], Some(&task), submit.clone()),
         Err(Error::Denied)
     );
+    let mut wrong_plan = submit.clone();
+    wrong_plan["plan_sha256"] = json!("e".repeat(64));
+    assert_eq!(
+        call(agent, "POST", &[], Some(&task), wrong_plan),
+        Err(Error::Invalid)
+    );
     for _ in 0..2 {
         assert_eq!(
             call(agent, "POST", &[], Some(&task), submit.clone()).unwrap()["state"],
@@ -37,6 +43,20 @@ pub(crate) fn test_task_history(writer: &Writer) {
         "nick"
     );
     let payload = json!({"plan_sha256":g.plan.plan_sha256});
+    let sibling: Grant = parse(json!({"owner":"nick","agent":"other","expires_at":4102444800_i64,"plan":{
+        "project":"other","runner":"other-worker","revision":"f".repeat(40),"sha256":"a".repeat(64),
+        "steps":["other.sh"],"artifacts":["result.txt"],"plan_sha256":"e".repeat(64)
+    }})).unwrap();
+    let sibling_worker = Access::Worker(&sibling);
+    assert_eq!(
+        call(sibling_worker, "POST", &["claim"], None, payload.clone()),
+        Err(Error::Denied)
+    );
+    let sibling_plan = json!({"plan_sha256":sibling.plan.plan_sha256});
+    assert_eq!(
+        call(sibling_worker, "POST", &["claim"], None, sibling_plan).unwrap()["task"],
+        Value::Null
+    );
     let claim = call(worker, "POST", &["claim"], None, payload.clone()).unwrap()["task"].clone();
     assert_eq!(claim["task_id"], task);
     assert_eq!(
