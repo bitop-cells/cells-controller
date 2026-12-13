@@ -72,17 +72,76 @@ impl Writer {
         }
         Ok(row.get::<_, i64>(0) >= i64::from(quota))
     }
-    pub fn check(&self) {
-        if self
-            .0
-            .lock()
-            .ok()
-            .and_then(|mut db| db.query_one("SELECT NOT pg_is_in_recovery()", &[]).ok())
-            .is_none_or(|r| !r.get::<_, bool>(0))
-        {
+    /// Guest chunks are frequent. Resolve ownership and record the same
+    /// claim/finish transitions on the existing writer connection. Never
+    /// hold the writer mutex or a transaction across the worker exchange.
+    /// Ok(None) means no authorized destination.
+    pub fn transfer(
+        &self,
+        actor: &str,
+        key: &str,
+        command: &[&str],
+        send: impl FnOnce(&str, &[&str]) -> Result<Value, Value>,
+    ) -> Result<Option<Value>, Value> {
+        let [verb @ ("put" | "get"), reference, ..] = command else {
+            return Ok(None);
+        };
+        let Some((cid, _)) = reference.split_once('@') else {
+            return Ok(None);
+        };
+        if !cell_id(cid) || !id(key) {
+            return Ok(None);
+        }
+        let unavailable = || json!({"error":"ledger unavailable; verify outcome","request_id":key});
+        // Check the writer session and resolve the assignment in one round trip.
+        const DESTINATION: &str = "SELECT NOT pg_is_in_recovery(),
+            (SELECT a.host FROM assignments a WHERE a.id=$1
+              AND ($2='operator' OR EXISTS
+              (SELECT 1 FROM ownership o WHERE o.cell_id=a.id AND o.host=a.host
+               AND o.actor=$2 AND o.released_at IS NULL)))";
+        let host = {
+            let mut db = self.0.lock().map_err(|_| unavailable())?;
+            let row = Self::primary(db.query_one(DESTINATION, &[&cid, &actor]).ok());
+            let Some(host) = row.get::<_, Option<String>>(1) else {
+                return Ok(None);
+            };
+            claim(&mut db, key, actor, 0, verb, Some(&host), Some(cid))?;
+            host
+        };
+        let mut result = send(&host, command).and_then(|v| {
+            if v["id"] == cid {
+                Ok(v)
+            } else {
+                Err(json!({"error":"unconfirmed transfer"}))
+            }
+        });
+        let status = if result.is_ok() { "ok" } else { "unconfirmed" };
+        let mut db = self.0.lock().map_err(|_| unavailable())?;
+        finish(&mut db, key, Some(&host), Some(cid), status, false)?;
+        let reply = match &mut result {
+            Ok(v) | Err(v) => v,
+        };
+        if reply.is_object() {
+            reply["request_id"] = json!(key);
+        }
+        result.map(Some)
+    }
+
+    fn primary(row: Option<postgres::Row>) -> postgres::Row {
+        let Some(row) = row.filter(|row| row.get::<_, bool>(0)) else {
             eprintln!("writer session lost; closing control connections");
             std::process::exit(1);
-        }
+        };
+        row
+    }
+
+    pub fn check(&self) {
+        Self::primary(
+            self.0
+                .lock()
+                .ok()
+                .and_then(|mut db| db.query_one("SELECT NOT pg_is_in_recovery()", &[]).ok()),
+        );
     }
 }
 pub struct Ledger(Client);
@@ -459,6 +518,60 @@ mod tests {
         assert_eq!(
             history(&mut db, 0, Some(&rejected)).unwrap()[0]["actor"],
             actor
+        );
+
+        let cid = format!("c-{}", "1".repeat(32));
+        db.execute(
+            "INSERT INTO assignments(name,id,host) VALUES ('project',$1,'worker')",
+            &[&cid],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE ownership SET cell_id=$1,host='worker' WHERE request_id=$2",
+            &[&cid, &lost],
+        )
+        .unwrap();
+        let writer = Writer(std::sync::Mutex::new(db));
+        let reference = format!("{cid}@1");
+        let cmd = ["get", &reference, "report.txt", "0"];
+        let key = "4".repeat(32);
+        assert_eq!(
+            writer.transfer("bob", &key, &cmd, |_, _| panic!()).unwrap(),
+            None
+        );
+        let result = writer
+            .transfer(actor, &key, &cmd, |host, args| {
+                assert_eq!(host, "worker");
+                assert_eq!(args, cmd);
+                assert!(writer.0.try_lock().is_ok());
+                Ok(json!({"id":cid}))
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(result["request_id"], key);
+        assert!(writer.transfer(actor, &key, &cmd, |_, _| panic!()).is_err());
+        let next = "5".repeat(32);
+        assert!(
+            writer
+                .transfer(actor, &next, &cmd, |_, _| Ok(json!({"id":"other"})))
+                .is_err()
+        );
+        let mut db = writer.0.lock().unwrap();
+        assert_eq!(
+            history(&mut db, 0, Some(&next)).unwrap()[0]["state"],
+            "unconfirmed"
+        );
+        db.execute(
+            "UPDATE ownership SET released_at=now() WHERE cell_id=$1",
+            &[&cid],
+        )
+        .unwrap();
+        drop(db);
+        assert_eq!(
+            writer
+                .transfer(actor, &"6".repeat(32), &cmd, |_, _| panic!())
+                .unwrap(),
+            None
         );
     }
 }

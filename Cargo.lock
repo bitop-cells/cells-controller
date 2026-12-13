@@ -102,6 +102,7 @@ dependencies = [
 name = "cells-controller"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "cells-core",
  "http-body-util",
  "hyper",

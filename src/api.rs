@@ -1,5 +1,6 @@
 //! Private HTTPS adapter. Roles come from pinned certificates, never headers.
 //! No endpoint accepts arbitrary argv. Each connection serves a single request.
+mod transfer;
 use super::*;
 use cells_controller::pg;
 use cells_core::{
@@ -52,7 +53,9 @@ impl Role {
             ("POST", ["cells"] | ["cells", _, "start" | "stop"]) | ("DELETE", ["cells", _]) => {
                 matches!(self, Self::Runner | Self::Manager | Self::Operator)
             }
-            ("POST", ["cells", _, "exec"]) => matches!(self, Self::Runner | Self::Operator),
+            ("POST", ["cells", _, "exec" | "put" | "get"]) => {
+                matches!(self, Self::Runner | Self::Operator)
+            }
             ("POST", ["hosts", _, "drain" | "resume"]) => {
                 matches!(self, Self::Manager | Self::Operator)
             }
@@ -255,10 +258,11 @@ fn route(
     if method == "GET" {
         match tail {
             ["me"] => {
-                return reply(
-                    200,
-                    json!({"principal":actor,"role":format!("{:?}",account.role).to_lowercase(),"kind":account.kind,"max_cells":if admin{None}else{Some(account.quota)}}),
-                );
+                let mut me = json!({"principal":actor,"role":format!("{:?}",account.role).to_lowercase(),"kind":account.kind,"max_cells":if admin{None}else{Some(account.quota)}});
+                if account.role == Role::Runner {
+                    me["file_transfer"] = json!("chunks-v1");
+                }
+                return reply(200, me);
             }
             ["hosts"] | ["overview"] | ["cells"] if fleet => {
                 return outcome(call(&[if tail[0] == "cells" { "list" } else { tail[0] }]));
@@ -362,6 +366,26 @@ fn route(
     if let ["cells", id, rest @ ..] = tail
         && valid_id(id)
     {
+        if let ("POST", [op @ ("put" | "get")]) = (method, rest) {
+            let Some(command) = transfer::command(op, id, body) else {
+                return bad();
+            };
+            let Some(writer) = &hub.writer else {
+                return failed();
+            };
+            let args = command.iter().map(String::as_str).collect::<Vec<_>>();
+            // The writer enforces active ownership and resolves the host together.
+            return match writer.transfer(actor, key, &args, |host, cmd| {
+                if !hub.hosts.iter().any(|h| h == host) {
+                    return Err(missing(host));
+                }
+                hub.send(host, cmd)
+            }) {
+                Ok(None) => denied(),
+                Ok(Some(v)) => outcome(Ok(v)),
+                Err(e) => outcome(Err(e)),
+            };
+        }
         if !fleet {
             match pg::owns(&dir, actor, id) {
                 Ok(true) => (),
@@ -434,7 +458,8 @@ async fn handle(
             Err(_) => failed(),
         });
     }
-    let Ok(Ok(bytes)) = timeout(Duration::from_secs(4), Limited::new(body, 16384).collect()).await
+    let limit = transfer::body_limit(&account.role, head.method.as_str(), head.uri.path());
+    let Ok(Ok(bytes)) = timeout(Duration::from_secs(4), Limited::new(body, limit).collect()).await
     else {
         return Ok(bad());
     };
@@ -667,6 +692,9 @@ mod tests {
             ("POST", "cells/id/stop", true, true, true),
             ("DELETE", "cells/id", true, true, true),
             ("POST", "cells/id/exec", true, false, true),
+            ("POST", "cells/id/put", true, false, true),
+            ("POST", "cells/id/get", true, false, true),
+            ("GET", "cells/id/get", false, false, false),
             ("POST", "hosts/h/drain", false, true, true),
             ("POST", "hosts/h/resume", false, true, true),
             ("DELETE", "hosts/h", false, false, false),
