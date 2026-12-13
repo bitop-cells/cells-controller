@@ -12,7 +12,6 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError, SyncSender},
     },
     thread,
@@ -22,13 +21,21 @@ use std::{
 type Reply = Result<Value, Value>;
 struct Session {
     tx: SyncSender<Job>,
-    waiting: Arc<AtomicBool>,
+    waiting: bool,
 }
 impl Session {
-    fn submit(&self, job: Job) -> Result<(), Value> {
+    // Under the same lock as submit, drain any queued command before
+    // advertising idle. submit clears waiting before it wakes the link.
+    fn prepare_wait(&mut self, rx: &mpsc::Receiver<Job>) -> Option<Job> {
+        let next = rx.try_recv().ok();
+        self.waiting = next.is_none();
+        next
+    }
+
+    fn submit(&mut self, job: Job) -> Result<(), Value> {
         // A preview may only wake an idle link. Leave the queue available
         // for lifecycle work while a request or heartbeat is in flight.
-        let idle = self.waiting.swap(false, Ordering::AcqRel);
+        let idle = std::mem::take(&mut self.waiting);
         if job.advisory && !idle {
             return Err(json!({"error":"worker busy"}));
         }
@@ -129,7 +136,7 @@ impl Hub {
         self.sessions
             .lock()
             .unwrap()
-            .get(alias)
+            .get_mut(alias)
             .ok_or_else(|| missing(alias))?
             .submit(Job {
                 advisory,
@@ -194,7 +201,6 @@ impl Hub {
     fn agent(&self, alias: &str, mut conn: Server) -> io::Result<()> {
         let (tx, rx) = mpsc::sync_channel::<Job>(1);
         let mut sequence = 0u64;
-        let waiting = Arc::new(AtomicBool::new(false));
         let mut exchange = |args: &[String], advisory: bool| -> io::Result<Reply> {
             sequence += 1;
             conn.sock.set_read_timeout(Some(Duration::from_secs(
@@ -217,21 +223,23 @@ impl Hub {
             if sessions.contains_key(alias) {
                 return Err(fail("duplicate host session"));
             }
-            sessions.insert(
-                alias.to_owned(),
-                Session {
-                    tx,
-                    waiting: waiting.clone(),
-                },
-            );
+            sessions.insert(alias.to_owned(), Session { tx, waiting: false });
         }
         eprintln!("connected {alias}: authenticated hybrid TLS 1.3");
         let started = Instant::now();
         let result = (|| {
             while started.elapsed() < Duration::from_secs(3600) {
-                waiting.store(true, Ordering::Release);
-                let next = rx.recv_timeout(Duration::from_secs(5));
-                waiting.store(false, Ordering::Release);
+                let queued = self
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .get_mut(alias)
+                    .unwrap()
+                    .prepare_wait(&rx);
+                let next = match queued {
+                    Some(job) => Ok(job),
+                    None => rx.recv_timeout(Duration::from_secs(5)),
+                };
                 match next {
                     Ok(job) => {
                         if Instant::now() > job.until {
@@ -249,6 +257,18 @@ impl Hub {
                         let _ = job.reply.send(response);
                     }
                     Err(RecvTimeoutError::Timeout) => {
+                        // A sender may have won the race with the timer.
+                        if !std::mem::take(
+                            &mut self
+                                .sessions
+                                .lock()
+                                .unwrap()
+                                .get_mut(alias)
+                                .unwrap()
+                                .waiting,
+                        ) {
+                            continue;
+                        }
                         if exchange(&[], false)?.ok() != Some(json!("pong")) {
                             return Err(fail("heartbeat failed"));
                         }
@@ -359,10 +379,7 @@ mod tests {
     #[test]
     fn advisory_inspect_skips_busy_workers_and_preserves_the_queue() {
         let (tx, rx) = mpsc::sync_channel(1);
-        let session = Session {
-            tx,
-            waiting: Arc::new(AtomicBool::new(false)),
-        };
+        let mut session = Session { tx, waiting: false };
         let job = |advisory| Job {
             advisory,
             args: vec!["inspect".into()],
@@ -371,8 +388,9 @@ mod tests {
         };
         assert!(session.submit(job(true)).is_err());
         session.submit(job(false)).unwrap();
-        assert!(!rx.recv().unwrap().advisory);
-        session.waiting.store(true, Ordering::Release);
+        assert!(!session.prepare_wait(&rx).unwrap().advisory);
+        assert!(session.submit(job(true)).is_err());
+        assert!(session.prepare_wait(&rx).is_none());
         session.submit(job(true)).unwrap();
         assert!(rx.recv().unwrap().advisory);
         assert!(session.submit(job(true)).is_err());
