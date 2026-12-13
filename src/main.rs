@@ -100,6 +100,13 @@ impl Hub {
             send: &|alias, cmd| self.send(alias, cmd),
             legacy: None,
         };
+        #[cfg(feature = "pg")]
+        let reply = if let Some(path) = env::var_os("CELLS_PG_DIR") {
+            cells_controller::pg::operate(Path::new(&path), &args, pin.as_deref(), &router)
+        } else {
+            router.execute(&args, pin.as_deref())
+        };
+        #[cfg(not(feature = "pg"))]
         let reply = router.execute(&args, pin.as_deref());
         link::send(&mut conn, &reply)
     }
@@ -189,9 +196,21 @@ fn variable(name: &str) -> io::Result<PathBuf> {
         .ok_or_else(|| fail("missing controller configuration"))
 }
 fn main() -> io::Result<()> {
+    #[cfg(feature = "pg")]
+    if let Some(path) = env::var_os("CELLS_PG_DIR") {
+        let dir = Path::new(&path);
+        if env::args().nth(1).as_deref() == Some("ready") {
+            return cells_controller::pg::ready(dir);
+        }
+        cells_controller::pg::Ledger::initialize(dir)?;
+    }
+    #[cfg(not(feature = "pg"))]
+    if env::var_os("CELLS_PG_DIR").is_some() {
+        return Err(fail("PostgreSQL feature required"));
+    }
     let dir = variable("CREDENTIALS_DIRECTORY")?;
     let hub = Arc::new(Hub::load(&dir, variable("STATE_DIRECTORY")?)?);
-    cells_controller::fleet::Controller::open(&hub.state)?;
+    cells_controller::store::Store::open(&hub.state)?;
     let config = link::server(&dir)?;
     let address: SocketAddr = env::var("CELLS_LISTEN")
         .map_err(|_| fail("missing listen address"))?

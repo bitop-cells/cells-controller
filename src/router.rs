@@ -1,5 +1,5 @@
 //! The server and legacy Mac transport share a single command dispatcher.
-use crate::fleet::{Controller, choose};
+use crate::{fleet::choose, store::Store as Controller};
 use cells_core::{Host, Isolation, compute::Launch};
 use serde_json::{Value, json};
 use std::{path::Path, thread};
@@ -171,6 +171,7 @@ impl Router<'_> {
                 id,
                 ..,
             ] if id.starts_with("c-") => {
+                let id = id.split_once('@').map_or(*id, |(base, _)| base);
                 let dir = self.dir;
                 let known = Controller::open(dir)
                     .map_err(error)?
@@ -186,7 +187,7 @@ impl Router<'_> {
                     .ok_or_else(|| error("unknown ID; run cells-ctl list to refresh"))?;
                 require_alias(hosts, target)?;
                 let reply = (self.send)(target, args)?;
-                if *cmd == "delete" && reply["id"] == *id && reply["state"] == "deleted" {
+                if *cmd == "delete" && reply["id"] == id && reply["state"] == "deleted" {
                     Controller::open(dir)
                         .map_err(error)?
                         .deleted(id, target)

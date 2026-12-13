@@ -1,6 +1,9 @@
 //! Fleet placement and a separate, offline single-tenant lease simulator.
 pub mod fleet;
+#[cfg(feature = "pg")]
+pub mod pg;
 pub mod router;
+pub mod store;
 use cells_core::{Cell, CellSpec, Host, Isolation, Resources, State, plan, validate_hosts};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::{path::Path, time::Duration};
