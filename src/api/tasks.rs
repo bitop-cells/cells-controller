@@ -37,6 +37,7 @@ pub(super) fn identity(account: &Account, actor: &str) -> Answer {
             me["file_transfer"] = json!("chunks-v1");
             if account.grant.is_some() {
                 me["task_worker"] = json!(true);
+                me["cooperative_cancel"] = json!(true);
             }
         }
         Role::Submitter => {

@@ -72,6 +72,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     finished_at timestamptz,
     result_hash text
 );
+-- Only a claim that opted into cooperative cancellation can be interrupted.
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS cooperative boolean NOT NULL DEFAULT false;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS cancel_requested boolean NOT NULL DEFAULT false;
 -- One replaceable sample per active claim. Never copy output into events.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS live_log text
     CHECK (char_length(live_log) <= 1024);
@@ -102,4 +105,5 @@ CREATE TABLE IF NOT EXISTS task_events (
     cleanup text NOT NULL,
     recorded_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
+ALTER TABLE task_events ADD COLUMN IF NOT EXISTS cancel_request boolean NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS task_events_history ON task_events(task_id,seq);

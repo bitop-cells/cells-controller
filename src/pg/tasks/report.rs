@@ -14,6 +14,8 @@ struct Report {
     steps: Vec<Step>,
     artifacts: Vec<Artifact>,
     missing: Vec<Missing>,
+    #[serde(default)]
+    cancelled: bool,
     failure: Option<String>,
     cleanup_verified: bool,
     cleanup_error: Option<String>,
@@ -82,6 +84,15 @@ pub(super) fn validate(value: &Value, task: &str, plan: &Plan) -> Result<&'stati
         if !names.insert(&m.name) || !plan.artifacts.contains(&m.name) || m.reason.len() > 2048 {
             return Err(Error::Invalid);
         }
+    }
+    if r.cancelled {
+        if r.failure.is_some()
+            || !r.missing.is_empty()
+            || r.steps.iter().any(|s| s.exit_code.is_some_and(|c| c != 0))
+        {
+            return Err(Error::Invalid);
+        }
+        return Ok("cancelled");
     }
     if r.failure.is_some() || r.steps.iter().any(|s| s.exit_code.is_none()) {
         return Ok("unconfirmed");

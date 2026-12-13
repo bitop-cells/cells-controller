@@ -129,6 +129,8 @@ struct Submit {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Claim {
+    #[serde(default)]
+    cooperative: bool,
     plan_sha256: String,
 }
 #[derive(Deserialize)]
@@ -161,11 +163,15 @@ struct Finish {
 }
 
 fn summary(row: &Row) -> Value {
-    json!({"task_id":row.get::<_,String>("task_id"),"agent":row.get::<_,String>("agent"),
+    let mut value = json!({"task_id":row.get::<_,String>("task_id"),"agent":row.get::<_,String>("agent"),
         "project":row.get::<_,String>("project"),"revision":row.get::<_,String>("revision"),
         "state":row.get::<_,String>("state"),"step":row.get::<_,Option<String>>("step"),
         "cleanup":row.get::<_,String>("cleanup"),"created_at":row.get::<_,i64>("created"),
-        "updated_at":row.get::<_,i64>("updated")})
+        "updated_at":row.get::<_,i64>("updated")});
+    if row.get::<_, bool>("cancel_requested") {
+        value["cancel_requested"] = json!(true);
+    }
+    value
 }
 fn read(
     tx: &mut Transaction<'_>,
@@ -175,7 +181,7 @@ fn read(
     task: Option<&str>,
     before: Option<&str>,
 ) -> Result<Value> {
-    let rows=tx.query("SELECT task_id,agent,project,revision,state,step,cleanup,
+    let rows=tx.query("SELECT task_id,agent,project,revision,state,step,cleanup,cancel_requested,
         extract(epoch from created_at)::bigint AS created,extract(epoch from updated_at)::bigint AS updated,
         CASE WHEN $4::text IS NOT NULL AND state='running' AND deadline>now()
              AND expires_at>now() THEN live_log END AS sample,
@@ -208,7 +214,7 @@ fn read(
     details["report_expired"] = json!(row.get::<_, bool>("expired"));
     // The task id is globally unique and the row above was owner-scoped.
     let events = tx.query(
-        "SELECT state,step,cleanup,extract(epoch from recorded_at)::bigint
+        "SELECT state,step,cleanup,extract(epoch from recorded_at)::bigint,cancel_request
         FROM task_events WHERE task_id=$1 ORDER BY seq DESC LIMIT 32",
         &[&task],
     )?;
@@ -217,10 +223,14 @@ fn read(
             .iter()
             .rev()
             .map(|event| {
-                json!({
+                let mut entry = json!({
                     "state":event.get::<_,String>(0), "step":event.get::<_,Option<String>>(1),
                     "cleanup":event.get::<_,String>(2), "at":event.get::<_,i64>(3)
-                })
+                });
+                if event.get::<_, bool>(4) {
+                    entry["cancel_request"] = json!(true);
+                }
+                entry
             })
             .collect(),
     );
@@ -274,7 +284,7 @@ fn claim(tx: &mut Transaction<'_>, g: &Grant, input: Claim) -> Result<Value> {
     if input.plan_sha256 != g.plan.plan_sha256 || !g.active() {
         return Err(Error::Denied);
     }
-    let row=tx.query_opt("UPDATE tasks SET state='running',claim_id=gen_random_uuid(),
+    let row=tx.query_opt("UPDATE tasks SET state='running',claim_id=gen_random_uuid(),cooperative=$5,
         updated_at=clock_timestamp(),deadline=clock_timestamp()+((resources->>'ttl')::int+180)*interval '1 second'
         WHERE task_id=(SELECT task_id FROM tasks WHERE owner_id=$1 AND agent=$2 AND runner=$3
         AND plan_sha256=$4 AND expires_at>now() AND state='queued'
@@ -283,7 +293,7 @@ fn claim(tx: &mut Transaction<'_>, g: &Grant, input: Claim) -> Result<Value> {
             WHERE t.runner=$3 AND t.cleanup='unconfirmed' AND o.released_at IS NULL)
         ORDER BY created_at,task_id LIMIT 1 FOR UPDATE SKIP LOCKED)
         RETURNING task_id,replace(claim_id::text,'-',''),resources::text",
-        &[&g.owner,&g.agent,&g.plan.runner,&g.plan.plan_sha256])?;
+        &[&g.owner,&g.agent,&g.plan.runner,&g.plan.plan_sha256,&input.cooperative])?;
     let Some(row) = row else {
         return Ok(json!({"task":null}));
     };
@@ -344,11 +354,23 @@ fn worker(tx: &mut Transaction<'_>, g: &Grant, task: &str, op: &str, body: Value
         .filter(|s| id(s))
         .ok_or(Error::Invalid)?
         .to_owned();
-    let row=tx.query_opt("SELECT state,run_key,delete_key,result_hash,live_seq,deadline>now() AS in_time,expires_at>now() AND deadline>now() AS active FROM tasks
+    if op == "checkpoint" {
+        if body != json!({"claim_id":claim}) {
+            return Err(Error::Invalid);
+        }
+        // Read one flag without locking the task or the writer session.
+        let row=tx.query_opt("SELECT cancel_requested FROM tasks
+            WHERE task_id=$1 AND claim_id=$2::text::uuid AND runner=$3 AND owner_id=$4
+              AND agent=$5 AND plan_sha256=$6 AND cooperative AND run_key IS NOT NULL AND state='running'",
+            &[&task,&claim,&g.plan.runner,&g.owner,&g.agent,&g.plan.plan_sha256])?.ok_or(Error::Unknown)?;
+        return Ok(json!({"cancel_requested":row.get::<_,bool>(0)}));
+    }
+    let row=tx.query_opt("SELECT state,run_key,delete_key,result_hash,live_seq,cancel_requested,deadline>now() AS in_time,expires_at>now() AND deadline>now() AS active FROM tasks
         WHERE task_id=$1 AND claim_id=$2::text::uuid AND runner=$3 AND owner_id=$4 AND agent=$5 AND plan_sha256=$6 FOR UPDATE",
         &[&task,&claim,&g.plan.runner,&g.owner,&g.agent,&g.plan.plan_sha256])?.ok_or(Error::Unknown)?;
     let state: String = row.get("state");
     let run: Option<String> = row.get("run_key");
+    let requested: bool = row.get("cancel_requested");
     if op == "finish" {
         let input: Finish = parse(body)?;
         if input.claim_id != claim {
@@ -361,6 +383,11 @@ fn worker(tx: &mut Transaction<'_>, g: &Grant, task: &str, op: &str, body: Value
             } else {
                 Err(Error::Conflict)
             };
+        }
+        // A cancelled claim without a journal cannot have launched. Allow
+        // the worker to acknowledge that fact after its journal was refused.
+        if state == "cancelled" && requested && run.is_none() && input.report.is_null() {
+            return Ok(json!({"ok":true}));
         }
         if !matches!(state.as_str(), "running" | "unconfirmed") {
             return Err(Error::Conflict);
@@ -391,6 +418,18 @@ fn worker(tx: &mut Transaction<'_>, g: &Grant, task: &str, op: &str, body: Value
                 "verified"
             } else {
                 "unconfirmed"
+            };
+            let outcome = if outcome == "cancelled" {
+                if !requested {
+                    return Err(Error::Conflict);
+                }
+                if cleanup == "verified" {
+                    "cancelled"
+                } else {
+                    "unconfirmed"
+                }
+            } else {
+                outcome
             };
             (outcome, cleanup, Some(input.report.to_string()))
         };
@@ -429,6 +468,11 @@ fn worker(tx: &mut Transaction<'_>, g: &Grant, task: &str, op: &str, body: Value
                 if p.claim_id != claim || run.is_none() || !g.plan.steps.contains(&p.step) {
                     return Err(Error::Invalid);
                 }
+                // An announcement is also a checkpoint. Do not announce
+                // another script once the stop transaction has committed.
+                if requested {
+                    return Ok(json!({"ok":true,"cancel_requested":true}));
+                }
                 let new_step = record_progress(tx, g, task, &row, p)?;
                 if !new_step {
                     return Ok(json!({"ok":true}));
@@ -460,14 +504,44 @@ fn dispatch(
         return submit(tx, g, key, parse(body)?);
     }
     if let (Access::Agent(g), "POST", [task, "cancel"]) = (a, method, path) {
-        if !id(task) || key != Some(*task) || body != json!({}) {
+        let allow_running = body == json!({"allow_running":true});
+        if !id(task)
+            || key != Some(*task)
+            || (!allow_running && body != json!({}) && body != json!({"allow_running":false}))
+        {
             return Err(Error::Invalid);
         }
-        let changed=tx.execute("UPDATE tasks SET state='cancelled',cleanup='not_needed',finished_at=clock_timestamp(),updated_at=clock_timestamp()
-            WHERE task_id=$1 AND owner_id=$2 AND agent=$3 AND plan_sha256=$4 AND state='queued'",
-            &[task,&g.owner,&g.agent,&g.plan.plan_sha256])?;
-        if changed == 1 {
-            event(tx, task, &g.agent)?;
+        // The journal and cancellation race under the same row lock.
+        // No journal means launch is still fenced. After journal commit
+        // only a worker report with deletion proof can confirm cancellation.
+        let changed = tx.query_opt(
+            "UPDATE tasks SET
+            cancel_requested=(state='running'),
+            state=CASE WHEN run_key IS NULL THEN 'cancelled' ELSE state END,
+            cleanup=CASE WHEN run_key IS NULL THEN 'not_needed' ELSE cleanup END,
+            finished_at=CASE WHEN run_key IS NULL THEN clock_timestamp() ELSE NULL END,
+            updated_at=clock_timestamp()
+            WHERE task_id=$1 AND owner_id=$2 AND agent=$3 AND plan_sha256=$4 AND
+            (state='queued' OR ($5 AND state='running' AND cooperative AND NOT cancel_requested
+              AND expires_at>now() AND deadline>now())) RETURNING state",
+            &[
+                task,
+                &g.owner,
+                &g.agent,
+                &g.plan.plan_sha256,
+                &allow_running,
+            ],
+        )?;
+        if let Some(changed) = changed {
+            if changed.get::<_, String>(0) == "running" {
+                tx.execute(
+                    "INSERT INTO task_events(task_id,actor,state,step,cleanup,cancel_request)
+                    SELECT task_id,$2,state,step,cleanup,true FROM tasks WHERE task_id=$1",
+                    &[task, &g.agent],
+                )?;
+            } else {
+                event(tx, task, &g.agent)?;
+            }
         }
         let current = read(
             tx,
@@ -477,7 +551,9 @@ fn dispatch(
             Some(task),
             None,
         )?;
-        if current["state"] != "cancelled" {
+        if current["state"] != "cancelled"
+            && !(allow_running && current["cancel_requested"] == true)
+        {
             return Err(Error::Conflict);
         }
         return Ok(current);
@@ -532,7 +608,14 @@ impl Readers {
             connect: Box::new(connect),
         }
     }
-    fn get(&self, a: Access<'_>, path: &[&str], key: Option<&str>) -> Result<Value> {
+    fn get(
+        &self,
+        a: Access<'_>,
+        method: &str,
+        path: &[&str],
+        key: Option<&str>,
+        body: Value,
+    ) -> Result<Value> {
         let mut slot = self
             .slots
             .iter()
@@ -554,7 +637,7 @@ impl Readers {
         {
             return Err(Error::Unavailable);
         }
-        let value = dispatch(&mut tx, a, "GET", path, key, Value::Null)?;
+        let value = dispatch(&mut tx, a, method, path, key, body)?;
         tx.commit()?;
         Ok(value)
     }
@@ -591,8 +674,8 @@ impl Writer {
         key: Option<&str>,
         body: Value,
     ) -> Result<Value> {
-        if method == "GET" {
-            return self.1.get(a, path, key);
+        if method == "GET" || (method == "POST" && matches!(path, [_, "checkpoint"])) {
+            return self.1.get(a, method, path, key, body);
         }
         let mut db = self.0.lock().map_err(|_| Error::Unavailable)?;
         Self::primary(db.query_one("SELECT NOT pg_is_in_recovery()", &[]).ok());

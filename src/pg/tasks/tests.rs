@@ -47,6 +47,12 @@ pub(crate) fn test_task_history(writer: &Writer) {
         call(agent, "POST", &[&task, "cancel"], Some(&task), json!({})),
         Err(Error::Conflict)
     );
+    // The new flag cannot interrupt a worker using the old protocol.
+    let stop = json!({"allow_running":true});
+    assert_eq!(
+        call(agent, "POST", &[&task, "cancel"], Some(&task), stop.clone()),
+        Err(Error::Conflict)
+    );
     let token = &claim["claim_id"];
     let run = "7".repeat(32);
     let delete = "8".repeat(32);
@@ -68,6 +74,16 @@ pub(crate) fn test_task_history(writer: &Writer) {
         json!({"claim_id":token,"step":"test.sh"}),
     )
     .unwrap();
+    assert_eq!(
+        call(
+            worker,
+            "POST",
+            &[&task, "checkpoint"],
+            None,
+            json!({"claim_id":token})
+        ),
+        Err(Error::Unknown)
+    );
     let progress = |index, probe, log: &str| {
         call(
             worker,
@@ -136,6 +152,9 @@ pub(crate) fn test_task_history(writer: &Writer) {
             &[&run, &delete, &cid],
         )
         .unwrap();
+    let mut forged = body.clone();
+    forged["report"]["cancelled"] = json!(true);
+    assert_eq!(finish(forged), Err(Error::Conflict));
     for _ in 0..2 {
         finish(body.clone()).unwrap();
     }
@@ -265,6 +284,125 @@ pub(crate) fn test_task_history(writer: &Writer) {
             assert_eq!(
                 call(member, "GET", &[&id], None, json!({})).unwrap()["state"],
                 "unconfirmed"
+            );
+        }
+    }
+    let mut cooperative = payload.clone();
+    cooperative["cooperative"] = json!(true);
+    for (n, outcome) in [
+        (5, "before"),
+        (6, "unconfirmed"),
+        (7, "cancelled"),
+        (8, "succeeded"),
+    ] {
+        let before_journal = outcome == "before";
+        let id = n.to_string().repeat(32);
+        more["task_id"] = json!(id);
+        call(agent, "POST", &[], Some(&id), more.clone()).unwrap();
+        let claimed = call(worker, "POST", &["claim"], None, cooperative.clone()).unwrap();
+        let token = &claimed["task"]["claim_id"];
+        let keys = json!({"claim_id":token,"run":format!("1{n}").repeat(16),"delete":format!("3{n}").repeat(16)});
+        if !before_journal {
+            call(worker, "POST", &[&id, "journal"], None, keys.clone()).unwrap();
+        }
+        let cancel = |a, key| call(a, "POST", &[&id, "cancel"], key, stop.clone());
+        assert_eq!(cancel(member, Some(&id)), Err(Error::Denied));
+        assert_eq!(cancel(agent, None), Err(Error::Invalid));
+        let first = cancel(agent, Some(&id)).unwrap();
+        assert_eq!(first, cancel(agent, Some(&id)).unwrap());
+        if before_journal {
+            assert_eq!(first["state"], "cancelled");
+            assert_eq!(first["cleanup"], "not_needed");
+            call(
+                worker,
+                "POST",
+                &[&id, "finish"],
+                None,
+                json!({"claim_id":token,"report":null}),
+            )
+            .unwrap();
+            assert_eq!(
+                call(worker, "POST", &[&id, "journal"], None, keys),
+                Err(Error::Conflict)
+            );
+            call(
+                worker,
+                "POST",
+                &[&id, "finish"],
+                None,
+                json!({"claim_id":token,"report":null}),
+            )
+            .unwrap();
+        } else {
+            assert_eq!(first["state"], "running");
+            let stop_ack = call(
+                worker,
+                "POST",
+                &[&id, "progress"],
+                None,
+                json!({"claim_id":token,"step":"test.sh"}),
+            )
+            .unwrap();
+            assert_eq!(stop_ack["cancel_requested"], true);
+            assert_eq!(first, cancel(agent, Some(&id)).unwrap());
+            assert_eq!(first["cancel_requested"], true);
+            assert_eq!(
+                call(
+                    worker,
+                    "POST",
+                    &[&id, "checkpoint"],
+                    None,
+                    json!({"claim_id":token})
+                )
+                .unwrap()["cancel_requested"],
+                true
+            );
+            assert_eq!(
+                call(
+                    worker,
+                    "POST",
+                    &[&id, "checkpoint"],
+                    None,
+                    json!({"claim_id":"0".repeat(32)})
+                ),
+                Err(Error::Unknown)
+            );
+            let mut partial = report.clone();
+            partial["task_id"] = json!(id);
+            partial["cancelled"] = json!(true);
+            partial["steps"] = json!([]);
+            partial["artifacts"] = json!([]);
+            writer.0.lock().unwrap().execute("INSERT INTO operations(request_id,actor,verb,state,cell_id) VALUES ($1,'builder','run','ok',$2)",&[&keys["run"].as_str().unwrap(),&cid]).unwrap();
+            let complete = |r| {
+                call(
+                    worker,
+                    "POST",
+                    &[&id, "finish"],
+                    None,
+                    json!({"claim_id":token,"report":r}),
+                )
+            };
+            assert_eq!(complete(partial.clone()), Err(Error::Conflict));
+            if outcome == "unconfirmed" {
+                partial["cleanup_verified"] = json!(false);
+            } else {
+                writer.0.lock().unwrap().execute("INSERT INTO operations(request_id,actor,verb,state,cell_id) VALUES ($1,'builder','delete','ok',$2)",&[&keys["delete"].as_str().unwrap(),&cid]).unwrap();
+                if outcome == "succeeded" {
+                    partial = report.clone();
+                    partial["task_id"] = json!(id);
+                }
+            }
+            complete(partial.clone()).unwrap();
+            complete(partial).unwrap();
+            let after = call(member, "GET", &[&id], None, json!({})).unwrap();
+            assert_eq!(after["state"], outcome);
+            assert_eq!(
+                after["cleanup"],
+                if outcome == "unconfirmed" {
+                    "unconfirmed"
+                } else {
+                    "verified"
+                }
             );
         }
     }
