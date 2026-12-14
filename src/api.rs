@@ -6,6 +6,8 @@ mod project_launch;
 mod projects;
 mod streams;
 mod tasks;
+#[cfg(feature = "terminal")]
+mod terminal;
 mod transfer;
 use super::*;
 use cells_controller::pg;
@@ -837,6 +839,18 @@ where
             .headers
             .get("idempotency-key")
             .map(|v| v.to_str().unwrap_or(""));
+        #[cfg(feature = "terminal")]
+        if let Some(id) = terminal::target(head.uri.path()) {
+            return terminal::serve(
+                &hub,
+                &actor,
+                &account,
+                id,
+                head.method.as_str(),
+                key,
+                &bytes,
+            );
+        }
         if head.uri.path() == "/v1/services" {
             return services(
                 &hub,

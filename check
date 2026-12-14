@@ -28,4 +28,4 @@ fi
 for tool in initdb pg_ctl; do
   command -v "$tool" >/dev/null || { echo "Add PostgreSQL bin to PATH for the isolated database test" >&2; exit 1; }
 done
-cargo test --locked --features pg --lib isolated_postgres_quota_recovery -- --ignored
+cargo test --locked --all-features --lib isolated_postgres_quota_recovery -- --ignored

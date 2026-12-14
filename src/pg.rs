@@ -7,6 +7,8 @@ pub mod project_network;
 pub mod projects;
 mod sandboxes;
 pub mod tasks;
+#[cfg(feature = "terminal")]
+mod terminal;
 mod upload;
 pub use sandboxes::{WORKSPACE_AGENT_LIMIT, WorkspaceAgent};
 pub const TRANSFER_CHUNK: usize = 49152;
@@ -895,5 +897,7 @@ mod tests {
         network::test_project_launch_network(&writer);
         projects::test_projects(&writer, &mut ledger);
         project_network::test_project_network(&writer, &mut ledger);
+        #[cfg(feature = "terminal")]
+        terminal::test_terminal(&writer);
     }
 }

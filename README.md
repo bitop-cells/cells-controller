@@ -21,6 +21,22 @@ PostgreSQL 17.
 cargo test --locked --features pg isolated_postgres_quota_recovery -- --ignored
 ```
 
+## Isolated terminal checks
+
+The optional `terminal` feature includes PostgreSQL and adds
+`POST /v1/cells/{id}/terminal` to the private management API. The normal
+`pg` build omits this route. Use `../cells-web/check terminal` with
+disposable identities and the test helper described in that repository.
+
+Each exchange requires a dedicated, linked compute runner and an exact
+assignment to its running Ubuntu Cell. The controller checks launch
+network approval, host, generation and lease. It binds the guest session
+key to the runner, owner, Cell, generation and terminal ID. The ledger
+records the request ID and outcome without terminal content. Each runner
+can submit 32 requests in a rolling second per controller process.
+A request with an uncertain outcome is never resubmitted. Read the
+previous cursor with a fresh request ID before deciding what to do next.
+
 ## Opt-in two-worker relay
 
 The cross-worker library is exercised by `python3 -B tests/relay.py` and

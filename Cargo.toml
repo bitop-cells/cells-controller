@@ -6,6 +6,7 @@ publish = false
 repository = "https://github.com/bitop-cells/cells-controller"
 
 [features]
+terminal = ["pg"]
 pg = ["dep:sha2", "dep:base64", "dep:postgres", "dep:tokio-postgres-rustls", "dep:rustls", "dep:tokio","dep:tokio-rustls","dep:hyper","dep:hyper-util","dep:http-body-util","dep:tokio-stream","dep:serde"]
 
 [dependencies]
