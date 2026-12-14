@@ -476,6 +476,16 @@ fn service_permission_is_part_of_the_digest() {
 }
 pub(crate) fn test_task_service(writer: &Writer) {
     let g = service_grant();
+    assert_eq!(
+        writer.task(
+            Access::Worker(&g),
+            "POST",
+            &["claim"],
+            None,
+            json!({"plan_sha256":g.plan.plan_sha256})
+        ),
+        Err(Error::Denied)
+    );
     let task = "1234567890abcdef".repeat(2);
     let run = "7890abcdef123456".repeat(2);
     let cid = format!("c-{}", "9f".repeat(16));

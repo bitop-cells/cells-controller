@@ -46,6 +46,7 @@ impl Session {
 }
 struct Job {
     advisory: bool,
+    read_timeout: Duration,
     args: Vec<String>,
     reply: SyncSender<Reply>,
     until: Instant,
@@ -60,13 +61,14 @@ impl Job {
         // A heartbeat or step probe can start between idle preflight and
         // audit commit. Permit a task fetch to queue briefly behind it.
         // Never resend after submit, including on an ambiguous timeout.
-        let (advisory, queue, wait) = match (bounded, args.first()) {
-            (true, Some(&"fetch")) => (false, 1, 12),
-            (true, _) => (true, 1, 6),
-            (false, _) => (false, 5, 95),
+        let (advisory, queue, read, wait) = match (bounded, args.first()) {
+            (true, Some(&"fetch")) => (false, 1, 10, 12),
+            (true, _) => (true, 1, 5, 6),
+            (false, _) => (false, 5, 94, 95),
         };
         let job = Self {
             advisory,
+            read_timeout: Duration::from_secs(read),
             args: args.iter().map(|s| s.to_string()).collect(),
             reply,
             until: now + Duration::from_secs(queue),
@@ -255,11 +257,9 @@ impl Hub {
     fn agent(&self, alias: &str, mut conn: Server) -> io::Result<()> {
         let (tx, rx) = mpsc::sync_channel::<Job>(1);
         let mut sequence = 0u64;
-        let mut exchange = |args: &[String], advisory: bool| -> io::Result<Reply> {
+        let mut exchange = |args: &[String], read_timeout: Duration| -> io::Result<Reply> {
             sequence += 1;
-            conn.sock.set_read_timeout(Some(Duration::from_secs(
-                if args.is_empty() || advisory { 5 } else { 94 },
-            )))?;
+            conn.sock.set_read_timeout(Some(read_timeout))?;
             link::send(&mut conn, &(sequence, args))?;
             let (echo, reply): (u64, Value) = link::read(&mut conn, link::MAX_FRAME)?;
             agent_reply(
@@ -269,7 +269,7 @@ impl Hub {
                 reply,
             )
         };
-        if exchange(&[], false)?.ok() != Some(json!("pong")) {
+        if exchange(&[], Duration::from_secs(5))?.ok() != Some(json!("pong")) {
             return Err(fail("missing hello"));
         }
         {
@@ -302,7 +302,7 @@ impl Hub {
                                 .send(Err(json!({"error":"host busy; request not sent"})));
                             continue;
                         }
-                        let mut response = exchange(&job.args, job.advisory)?;
+                        let mut response = exchange(&job.args, job.read_timeout)?;
                         if job.args.first().is_some_and(|s| s == "inspect")
                             && let Ok(Value::Object(ref mut obj)) = response
                         {
@@ -323,7 +323,7 @@ impl Hub {
                         ) {
                             continue;
                         }
-                        if exchange(&[], false)?.ok() != Some(json!("pong")) {
+                        if exchange(&[], Duration::from_secs(5))?.ok() != Some(json!("pong")) {
                             return Err(fail("heartbeat failed"));
                         }
                     }
@@ -434,12 +434,16 @@ mod tests {
     fn advisory_inspect_skips_busy_workers_and_preserves_the_queue() {
         let (tx, rx) = mpsc::sync_channel(1);
         let mut session = Session { tx, waiting: false };
-        let job = |advisory| Job {
-            advisory,
-            args: vec!["inspect".into()],
-            reply: mpsc::sync_channel(1).0,
-            until: Instant::now(),
+        let job = |bounded| {
+            Job::new(
+                &["inspect"],
+                bounded,
+                mpsc::sync_channel(1).0,
+                Instant::now(),
+            )
+            .0
         };
+        assert_eq!(job(true).read_timeout, Duration::from_secs(5));
         assert!(session.submit(job(true)).is_err());
         session.submit(job(false)).unwrap();
         assert!(!session.prepare_wait(&rx).unwrap().advisory);
@@ -452,7 +456,7 @@ mod tests {
     }
 
     #[test]
-    fn task_fetch_queues_once_with_a_short_deadline_and_normal_link_budget() {
+    fn task_fetch_queues_once_with_a_short_deadline_and_bounded_link_read() {
         let (tx, rx) = mpsc::sync_channel(1);
         let mut session = Session { tx, waiting: false };
         let now = Instant::now();
@@ -462,12 +466,14 @@ mod tests {
         session.submit(job).unwrap();
         let job = session.prepare_wait(&rx).unwrap();
         assert!(!job.advisory);
+        assert_eq!(job.read_timeout, Duration::from_secs(10));
         assert!(!job.expired(now + Duration::from_millis(999)));
         assert!(job.expired(now + Duration::from_secs(1)));
         assert!(session.prepare_wait(&rx).is_none());
         let (operator, wait) = Job::new(&fetch, false, mpsc::sync_channel(1).0, now);
         assert!(!operator.expired(now + Duration::from_secs(1)));
         assert_eq!(wait, Duration::from_secs(95));
+        assert_eq!(operator.read_timeout, Duration::from_secs(94));
     }
 
     #[test]

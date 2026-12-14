@@ -288,7 +288,10 @@ fn submit(tx: &mut Transaction<'_>, g: &Grant, key: Option<&str>, input: Submit)
     )
 }
 fn claim(tx: &mut Transaction<'_>, g: &Grant, input: Claim) -> Result<Value> {
-    if input.plan_sha256 != g.plan.plan_sha256 || !g.active() {
+    if input.plan_sha256 != g.plan.plan_sha256
+        || !g.active()
+        || (g.plan.service_port.is_some() && !input.cooperative)
+    {
         return Err(Error::Denied);
     }
     let row=tx.query_opt("UPDATE tasks SET state='running',claim_id=gen_random_uuid(),cooperative=$5,
