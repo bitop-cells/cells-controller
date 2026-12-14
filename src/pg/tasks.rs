@@ -601,6 +601,7 @@ fn dispatch(
         _ => Err(Error::Denied),
     }
 }
+mod inventory;
 mod report;
 mod service;
 
@@ -619,14 +620,8 @@ impl Readers {
             connect: Box::new(connect),
         }
     }
-    fn get(
-        &self,
-        a: Access<'_>,
-        method: &str,
-        path: &[&str],
-        key: Option<&str>,
-        body: Value,
-    ) -> Result<Value> {
+    /// One read-only repeatable-read snapshot of the primary.
+    fn snapshot<T>(&self, f: impl FnOnce(&mut Transaction<'_>) -> Result<T>) -> Result<T> {
         let mut slot = self
             .slots
             .iter()
@@ -648,9 +643,19 @@ impl Readers {
         {
             return Err(Error::Unavailable);
         }
-        let value = dispatch(&mut tx, a, method, path, key, body)?;
+        let value = f(&mut tx)?;
         tx.commit()?;
         Ok(value)
+    }
+    fn get(
+        &self,
+        a: Access<'_>,
+        method: &str,
+        path: &[&str],
+        key: Option<&str>,
+        body: Value,
+    ) -> Result<Value> {
+        self.snapshot(|tx| dispatch(tx, a, method, path, key, body))
     }
 }
 impl Writer {

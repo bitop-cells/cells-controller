@@ -120,15 +120,54 @@ pub(super) fn handle(
 mod tests {
     use super::*;
 
-    #[test]
-    fn service_requires_scoped_submitter_and_exact_task_request() {
-        let mut g: Grant = serde_json::from_value(json!({
+    fn service_grant() -> Grant {
+        serde_json::from_value(json!({
             "owner":"member", "agent":"submitter", "expires_at":4102444800_i64,
             "plan":{"project":"demo","revision":"0".repeat(40),"sha256":"a".repeat(64),
             "runner":"runner","steps":["test.sh"],"artifacts":["report.txt"],
             "plan_sha256":"b".repeat(64),"service_port":8080}
         }))
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn inventory_takes_one_copy_of_each_active_service_grant() {
+        let mut roster = Roster::new();
+        let mut expired = service_grant();
+        expired.expires_at = 1;
+        let mut offline = service_grant();
+        offline.plan.service_port = None;
+        for (name, mut grant) in [
+            ("active", service_grant()),
+            ("expired", expired),
+            ("offline", offline),
+        ] {
+            grant.agent = name.into();
+            grant.plan.runner = format!("{name}-runner");
+            let g = Arc::new(grant);
+            for (actor, role, quota) in [
+                (&g.agent, Role::Submitter, 0),
+                (&g.plan.runner, Role::Runner, 1),
+            ] {
+                roster.insert(
+                    actor.clone(),
+                    Account {
+                        role,
+                        kind: "service".into(),
+                        quota,
+                        grant: Some(g.clone()),
+                    },
+                );
+            }
+        }
+        let grants = service_grants(&roster);
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].agent, "active");
+    }
+
+    #[test]
+    fn service_requires_scoped_submitter_and_exact_task_request() {
+        let mut g = service_grant();
         let task = "a".repeat(32);
         let key = Some(task.as_str());
         let request =

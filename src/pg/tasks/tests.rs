@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::Arc;
 
 pub(crate) fn test_task_history(writer: &Writer) {
     let mut g: Grant = parse(
@@ -474,8 +475,100 @@ fn service_permission_is_part_of_the_digest() {
     g.plan.service_port = Some(8081);
     assert!(!g.valid());
 }
+/// Every table the inventory reads, plus the audit trails a write would touch.
+fn fingerprint(writer: &Writer) -> String {
+    let mut db = writer.0.lock().unwrap();
+    [
+        "tasks",
+        "operations",
+        "ownership",
+        "assignments",
+        "task_events",
+        "activity",
+    ]
+    .iter()
+    .map(|table| {
+        db.query_one(
+            &format!(
+                "SELECT md5(coalesce(string_agg(x::text,'|' ORDER BY x::text),'')) FROM {table} x"
+            ),
+            &[],
+        )
+        .unwrap()
+        .get::<_, String>(0)
+    })
+    .collect()
+}
+fn listed(writer: &Writer, grants: &[Arc<Grant>]) -> Value {
+    let before = fingerprint(writer);
+    let result = writer.services(grants).unwrap();
+    assert_eq!(before, fingerprint(writer));
+    let object = result.as_object().unwrap();
+    assert_eq!(object.len(), 2);
+    let observed = object["observed_at"].as_i64().unwrap();
+    for service in object["services"].as_array().unwrap() {
+        let fields: Vec<&String> = service.as_object().unwrap().keys().collect();
+        assert_eq!(fields, ["access", "cell_id", "expires_at", "host", "port"]);
+        assert!(service["expires_at"].as_i64().unwrap() > observed);
+    }
+    object["services"].clone()
+}
+/// 257 submitters, each with a distinct runner and one live service.
+fn test_service_overflow(writer: &Writer) {
+    let template = service_grant();
+    let grants: Vec<Arc<Grant>> = (1..=257)
+        .map(|i| {
+            let mut g = service_grant();
+            g.owner = "bulk".into();
+            g.agent = format!("bulk-agent-{i}");
+            g.plan.runner = format!("bulk-runner-{i}");
+            Arc::new(g)
+        })
+        .collect();
+    {
+        let mut db = writer.0.lock().unwrap();
+        db.batch_execute(&format!(
+            "INSERT INTO tasks(task_id,owner_id,agent,runner,project,revision,plan_sha256,resources,expires_at,deadline,claim_id,run_key,cooperative,state,step)
+             SELECT md5('bulk-task'||i),'bulk','bulk-agent-'||i,'bulk-runner-'||i,'demo','{}','{}','{{\"ttl\":120}}',
+             now()+interval '1 hour',now()+interval '300 seconds',gen_random_uuid(),md5('bulk-run'||i),true,'running','web.sh'
+             FROM generate_series(1,257) AS i;
+             INSERT INTO operations(request_id,actor,host,cell_id,verb,state)
+             SELECT md5('bulk-run'||i),'bulk-runner-'||i,'host','c-'||md5('bulk-cell'||i),'run','ok' FROM generate_series(1,257) AS i;
+             INSERT INTO ownership(request_id,actor,host,cell_id)
+             SELECT md5('bulk-run'||i),'bulk-runner-'||i,'host','c-'||md5('bulk-cell'||i) FROM generate_series(1,257) AS i;
+             INSERT INTO assignments(name,host,id)
+             SELECT 'job-'||left(md5('bulk-run'||i),12),'host','c-'||md5('bulk-cell'||i) FROM generate_series(1,257) AS i;",
+            template.plan.revision, template.plan.plan_sha256
+        ))
+        .unwrap();
+    }
+    let full = listed(writer, &grants[..256]);
+    let cells: Vec<&str> = full
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["cell_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(cells.len(), 256);
+    assert!(cells.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(
+        full.as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["access"] == "unused")
+    );
+    let mut reversed = grants[..256].to_vec();
+    reversed.reverse();
+    assert_eq!(listed(writer, &reversed), full);
+    // One entry too many is a failure, never a truncated list.
+    assert_eq!(writer.services(&grants), Err(Error::Unavailable));
+}
 pub(crate) fn test_task_service(writer: &Writer) {
     let g = service_grant();
+    let held = [Arc::new(service_grant())];
+    let services = || listed(writer, &held);
+    assert_eq!(services(), json!([]));
+    assert_eq!(listed(writer, &[]), json!([]));
     assert_eq!(
         writer.task(
             Access::Worker(&g),
@@ -532,7 +625,108 @@ pub(crate) fn test_task_service(writer: &Writer) {
     enlarged.lease_seconds += 1;
     assert!(!writer.private_launch(&g, &run, &enlarged).unwrap());
     assert_eq!(refused(&g), Err(Error::Unknown));
+    assert_eq!(services(), json!([]));
     mutate("UPDATE tasks SET step='web.sh' WHERE task_id=$1");
+    let epoch = |sql: &str| -> i64 {
+        writer
+            .0
+            .lock()
+            .unwrap()
+            .query_one(
+                &format!("SELECT floor(extract(epoch FROM ({sql})))::bigint"),
+                &[],
+            )
+            .unwrap()
+            .get(0)
+    };
+    let entry = |expires: i64, access: &str| json!([{"cell_id":cid,"host":"host","port":8080,"expires_at":expires,"access":access}]);
+    // The lease, 120 seconds after the run began, ends before the task
+    // deadline, the task expiry and the grant.
+    let lease = epoch(&format!(
+        "SELECT started_at+interval '120 seconds' FROM operations WHERE request_id='{run}'"
+    ));
+    assert_eq!(services(), entry(lease, "unused"));
+    {
+        // The inventory never waits for the mutation session.
+        let _guard = writer.0.lock().unwrap();
+        assert_eq!(
+            writer.services(&held).unwrap()["services"],
+            entry(lease, "unused")
+        );
+    }
+    let variant = |change: fn(&mut Grant)| {
+        let mut other = service_grant();
+        change(&mut other);
+        Arc::new(other)
+    };
+    let ordinary: Grant = parse(
+        json!({"owner":"nick","agent":"codex","expires_at":4102444800_i64,"plan":{
+            "project":"demo","runner":"builder","revision":"a".repeat(40),"sha256":"b".repeat(64),
+            "steps":["test.sh","test.sh"],"artifacts":["report.txt"],"plan_sha256":"c".repeat(64)
+        }}),
+    )
+    .unwrap();
+    let strangers = [
+        Arc::new(ordinary),
+        variant(|o| o.owner = "bob".into()),
+        variant(|o| o.agent = "another".into()),
+        variant(|o| o.plan.runner = "other-runner".into()),
+        variant(|o| o.plan.plan_sha256 = "e".repeat(64)),
+        variant(|o| o.plan.service_port = None),
+        variant(|o| o.expires_at = 1),
+    ];
+    for stranger in &strangers {
+        assert_eq!(listed(writer, std::slice::from_ref(stranger)), json!([]));
+    }
+    // Other submitters neither hide nor duplicate the authorized entry.
+    let mut roster = strangers[..3].to_vec();
+    roster.push(held[0].clone());
+    assert_eq!(listed(writer, &roster), entry(lease, "unused"));
+    // An expired or unscoped grant of the same submitter is ignored, but two
+    // live service grants for one submitter are refused.
+    roster.push(strangers[5].clone());
+    roster.push(strangers[6].clone());
+    assert_eq!(listed(writer, &roster), entry(lease, "unused"));
+    roster.push(strangers[3].clone());
+    assert_eq!(writer.services(&roster), Err(Error::Unavailable));
+    // Each remaining bound limits the advertised expiry on its own.
+    let soon = epoch("SELECT now()") + 40;
+    let mut brief = service_grant();
+    brief.expires_at = soon;
+    assert_eq!(listed(writer, &[Arc::new(brief)]), entry(soon, "unused"));
+    for (column, restore) in [
+        ("deadline", "now()+interval '300 seconds'"),
+        ("expires_at", "now()+interval '1 hour'"),
+    ] {
+        mutate(&format!(
+            "UPDATE tasks SET {column}=now()+interval '50 seconds' WHERE task_id=$1"
+        ));
+        let bound = epoch(&format!(
+            "SELECT {column} FROM tasks WHERE task_id='{task}'"
+        ));
+        assert!(bound < lease);
+        assert_eq!(services(), entry(bound, "unused"));
+        mutate(&format!(
+            "UPDATE tasks SET {column}={restore} WHERE task_id=$1"
+        ));
+    }
+    // A target that is not a worker alias fails the listing instead of leaking.
+    let rehost = |name: &str| {
+        let mut db = writer.0.lock().unwrap();
+        for table in ["operations", "ownership"] {
+            db.execute(
+                &format!("UPDATE {table} SET host=$2 WHERE cell_id=$1"),
+                &[&cid, &name],
+            )
+            .unwrap();
+        }
+        db.execute("UPDATE assignments SET host=$2 WHERE id=$1", &[&cid, &name])
+            .unwrap();
+    };
+    rehost("Not A Host");
+    assert_eq!(writer.services(&held), Err(Error::Unavailable));
+    rehost("host");
+    assert_eq!(services(), entry(lease, "unused"));
     let mut other = service_grant();
     other.agent = "another".into();
     assert_eq!(refused(&other), Err(Error::Unknown));
@@ -550,6 +744,7 @@ pub(crate) fn test_task_service(writer: &Writer) {
     ] {
         mutate(&format!("UPDATE tasks SET {flag} WHERE task_id=$1"));
         assert_eq!(refused(&g), Err(Error::Unknown));
+        assert_eq!(services(), json!([]));
         mutate(&format!("UPDATE tasks SET {inverse} WHERE task_id=$1"));
     }
     // Check a genuine lease expiry independently of the task deadline.
@@ -570,17 +765,23 @@ pub(crate) fn test_task_service(writer: &Writer) {
         let apply = |sql: &str| writer.0.lock().unwrap().execute(sql, &[&cid]).unwrap();
         assert_eq!(apply(invalidate), 1);
         assert_eq!(refused(&g), Err(Error::Unknown));
+        assert_eq!(services(), json!([]));
         assert_eq!(apply(restore), 1);
     }
     mutate("UPDATE tasks SET created_at=now()-interval '10 minutes' WHERE task_id=$1");
     let age_run = |sql: &str| writer.0.lock().unwrap().execute(sql, &[&run]).unwrap();
     age_run("UPDATE operations SET started_at=now()-interval '3 minutes' WHERE request_id=$1");
     assert_eq!(refused(&g), Err(Error::Unknown));
+    assert_eq!(services(), json!([]));
     age_run("UPDATE operations SET started_at=now() WHERE request_id=$1");
+    let lease = epoch(&format!(
+        "SELECT started_at+interval '120 seconds' FROM operations WHERE request_id='{run}'"
+    ));
     assert_eq!(
         writer.task_service(&g, &task, |_| false, |_, _| panic!("busy worker contacted")),
         Err(Error::ServiceBusy)
     );
+    assert_eq!(services(), entry(lease, "unused"));
     let result = writer
         .task_service(
             &g,
@@ -598,6 +799,7 @@ pub(crate) fn test_task_service(writer: &Writer) {
         json!({"task_id":task,"plan_sha256":g.plan.plan_sha256,"port":8080,"untrusted_text":"test"})
     );
     assert_eq!(refused(&g), Err(Error::Conflict));
+    assert_eq!(services(), entry(lease, "consumed"));
     assert_eq!(
         writer.task_service(&g, &task, |_| false, |_, _| panic!("duplicate dispatched")),
         Err(Error::Conflict)
@@ -633,6 +835,8 @@ pub(crate) fn test_task_service(writer: &Writer) {
         ),
         Err(Error::Unknown)
     );
+    // A consumed read on a cancelled task is not listed at all.
+    assert_eq!(services(), json!([]));
     let mut db = writer.0.lock().unwrap();
     let states:Vec<String>=db.query("SELECT state FROM operations WHERE actor='svc-agent' AND verb='task-service' ORDER BY seq",&[]).unwrap().into_iter().map(|r|r.get(0)).collect();
     assert_eq!(states, ["ok", "unconfirmed"]);
@@ -657,14 +861,36 @@ pub(crate) fn test_task_service(writer: &Writer) {
                 &[&current, &fresh],
             )
             .unwrap();
+        assert_eq!(services(), entry(lease, "unused"));
         assert_eq!(
             writer.task_service(&g, &fresh, |_| true, |_, _| response),
             Err(Error::Unavailable)
         );
+        // A failed or unconfirmed read spent the key as well.
+        assert_eq!(services(), entry(lease, "consumed"));
         assert_eq!(
             writer.task_service(&g, &fresh, |_| true, |_, _| panic!("failed read repeated")),
             Err(Error::Conflict)
         );
         current = fresh;
     }
+    // A dispatch that never recorded an outcome is consumed too.
+    let pending = format!("{:032x}", 700);
+    {
+        let mut db = writer.0.lock().unwrap();
+        db.execute(
+            "UPDATE tasks SET task_id=$2 WHERE task_id=$1",
+            &[&current, &pending],
+        )
+        .unwrap();
+        drop(db);
+        assert_eq!(services(), entry(lease, "unused"));
+        writer.0.lock().unwrap().execute(
+            "INSERT INTO operations(request_id,verb,host,cell_id,state,actor) VALUES ($1,'task-service','host',$2,'dispatched','svc-agent')",
+            &[&super::service::key(&pending), &cid],
+        )
+        .unwrap();
+    }
+    assert_eq!(services(), entry(lease, "consumed"));
+    test_service_overflow(writer);
 }

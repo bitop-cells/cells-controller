@@ -104,9 +104,9 @@ fn roster(hub: &Hub) -> io::Result<Roster> {
     );
     Ok(map)
 }
-fn authenticate(hub: &Hub, map: &Roster, cert: &[u8]) -> io::Result<(String, Account)> {
+fn authenticate(hub: &Hub, map: &Roster, cert: &[u8]) -> io::Result<String> {
     let pins = link::PinSet::load(&hub.credentials)?;
-    for (name, account) in map {
+    for name in map.keys() {
         let key = if name == "operator" {
             "operator".to_string()
         } else {
@@ -114,7 +114,7 @@ fn authenticate(hub: &Hub, map: &Roster, cert: &[u8]) -> io::Result<(String, Acc
         };
         let der = fs::read(hub.credentials.join(format!("{key}.der")))?;
         if pins.matches(&key, &der, cert) {
-            return Ok((name.clone(), account.clone()));
+            return Ok(name.clone());
         }
     }
     Err(fail("invalid API certificate"))
@@ -461,12 +461,46 @@ fn route(
     }
     denied()
 }
+
+fn service_grants(roster: &Roster) -> Vec<Arc<pg::tasks::Grant>> {
+    // Each grant is shared by two accounts. Count only its submitter.
+    roster
+        .values()
+        .filter(|a| a.role == Role::Submitter)
+        .filter_map(|a| a.grant.as_ref())
+        .filter(|g| g.plan.service_port == Some(8080) && g.active())
+        .cloned()
+        .collect()
+}
+
+// This is a view of the current policy and ledger. Never issue a worker
+// command or consume a task's GET to determine whether it is available.
+fn services(hub: &Hub, role: &Role, roster: &Roster, method: &str, has_key: bool) -> Answer {
+    if !matches!(role, Role::Manager | Role::Operator) || method != "GET" {
+        return denied();
+    }
+    if has_key {
+        return bad();
+    }
+    let Some(writer) = &hub.writer else {
+        return failed();
+    };
+    let grants = service_grants(roster);
+    match writer.services(&grants) {
+        Ok(snapshot) => reply(200, snapshot),
+        Err(_) => failed(),
+    }
+}
+
 async fn handle(
     hub: Arc<Hub>,
     actor: String,
-    account: Account,
+    roster: Arc<Roster>,
     request: Request<Incoming>,
 ) -> Result<Answer, Infallible> {
+    let Some(account) = roster.get(&actor).cloned() else {
+        return Ok(denied());
+    };
     let (head, body) = request.into_parts();
     if head.uri.query().is_some()
         || head.headers.contains_key("origin")
@@ -537,6 +571,15 @@ async fn handle(
             .headers
             .get("idempotency-key")
             .map(|v| v.to_str().unwrap_or(""));
+        if head.uri.path() == "/v1/services" {
+            return services(
+                &hub,
+                &account.role,
+                &roster,
+                head.method.as_str(),
+                key.is_some(),
+            );
+        }
         route(
             &hub,
             &actor,
@@ -607,16 +650,16 @@ pub(super) fn start(listener: TcpListener, hub: Arc<Hub>) -> io::Result<()> {
                     };
                     let auth_hub = hub.clone();
                     let cert = cert.clone();
-                    let Ok(Ok((actor, acct))) = tokio::task::spawn_blocking(move || {
-                        authenticate(&auth_hub, &map, cert.as_ref())
+                    let auth_map = map.clone();
+                    let Ok(Ok(actor)) = tokio::task::spawn_blocking(move || {
+                        authenticate(&auth_hub, &auth_map, cert.as_ref())
                     })
                     .await
                     else {
                         return;
                     };
-                    let service = service_fn(move |req| {
-                        handle(hub.clone(), actor.clone(), acct.clone(), req)
-                    });
+                    let service =
+                        service_fn(move |req| handle(hub.clone(), actor.clone(), map.clone(), req));
                     let connection = http1::Builder::new()
                         .keep_alive(false)
                         .max_headers(32)
@@ -694,6 +737,27 @@ mod tests {
             sites: None,
             writer: None,
             preview_gate: Default::default(),
+        }
+    }
+
+    #[test]
+    fn services_require_a_manager_or_operator_and_a_readable_ledger() {
+        let hub = isolated_hub();
+        let roster = Roster::new();
+        let status = |role, method, key| {
+            services(&hub, &role, &roster, method, key)
+                .status()
+                .as_u16()
+        };
+        for role in [Role::Viewer, Role::Runner, Role::Member, Role::Submitter] {
+            assert_eq!(status(role, "GET", false), 403);
+        }
+        for role in [Role::Manager, Role::Operator] {
+            for method in ["POST", "DELETE", "HEAD"] {
+                assert_eq!(status(role.clone(), method, false), 403);
+            }
+            assert_eq!(status(role.clone(), "GET", true), 400);
+            assert_eq!(status(role, "GET", false), 503);
         }
     }
 
