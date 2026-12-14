@@ -69,7 +69,7 @@ fn service_request<'a>(
     let Access::Agent(g) = access else {
         return Err(Error::Denied);
     };
-    if g.plan.service_port != Some(8080) || !g.active() {
+    if g.plan.service().is_none() || !g.active() {
         return Err(Error::Denied);
     }
     if method != "POST" || key != Some(task) || !valid_hex(task) || *body != json!({}) {
@@ -175,10 +175,16 @@ mod tests {
         expired.expires_at = 1;
         let mut offline = service_grant();
         offline.plan.service_port = None;
+        let mut custom = service_grant();
+        custom.plan.service_port = Some(65535);
+        let mut privileged = service_grant();
+        privileged.plan.service_port = Some(1023);
         for (name, mut grant) in [
             ("active", service_grant()),
+            ("custom", custom),
             ("expired", expired),
             ("offline", offline),
+            ("privileged", privileged),
         ] {
             grant.agent = name.into();
             grant.plan.runner = format!("{name}-runner");
@@ -198,9 +204,18 @@ mod tests {
                 );
             }
         }
-        let grants = service_grants(&roster);
-        assert_eq!(grants.len(), 1);
-        assert_eq!(grants[0].agent, "active");
+        let mut ports: Vec<_> = service_grants(&roster)
+            .iter()
+            .map(|g| (g.agent.clone(), g.plan.service()))
+            .collect();
+        ports.sort();
+        assert_eq!(
+            ports,
+            [
+                ("active".to_owned(), Some(8080)),
+                ("custom".to_owned(), Some(65535))
+            ]
+        );
     }
 
     #[test]
@@ -219,6 +234,8 @@ mod tests {
             ("POST", None, json!({})),
             ("POST", Some("other"), json!({})),
             ("POST", key, json!({"port":8080})),
+            ("POST", key, json!({"port":9000})),
+            ("POST", key, json!({"service_port":9000})),
             ("POST", key, json!({"path":"/"})),
         ] {
             assert_eq!(
@@ -226,10 +243,21 @@ mod tests {
                 Err(Error::Invalid)
             );
         }
-        g.plan.service_port = None;
-        assert!(matches!(
-            service_request(Access::Agent(&g), &task, "POST", key, &json!({})),
-            Err(Error::Denied)
-        ));
+        // The plan alone names the port. The request stays an empty body.
+        for port in [1024, 9000, 65535] {
+            g.plan.service_port = Some(port);
+            let pinned = |body: Value| {
+                service_request(Access::Agent(&g), &task, "POST", key, &body).map(|_| ())
+            };
+            assert_eq!(pinned(json!({})), Ok(()));
+            assert_eq!(pinned(json!({"port":port})), Err(Error::Invalid));
+        }
+        for port in [None, Some(0), Some(80), Some(1023)] {
+            g.plan.service_port = port;
+            assert!(matches!(
+                service_request(Access::Agent(&g), &task, "POST", key, &json!({})),
+                Err(Error::Denied)
+            ));
+        }
     }
 }

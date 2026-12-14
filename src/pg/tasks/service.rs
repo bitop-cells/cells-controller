@@ -1,12 +1,11 @@
-//! A reviewed service task permits exactly one GET /, on its first boot.
+//! A reviewed service task permits exactly one GET /, on its first boot, on
+//! the single port its plan digest binds.
 //! Only the task ID enters from the submitter. The ledger selects the target.
 use super::{Error, Grant, Preview, Result, Writer, cell_id, hash, id};
 use crate::pg::finish;
 use cells_core::compute::Launch;
 use postgres::Client;
 use serde_json::{Value, json};
-
-pub(super) const PORT: u16 = 8080;
 
 /// One deterministic, domain-separated audit key per task. Its presence in
 /// the ledger, in any state, means the single read was spent.
@@ -29,7 +28,7 @@ pub(super) const FENCE: &str = "a.name='job-' || left(t.run_key,12) AND p.starte
 
 impl Writer {
     pub fn private_launch(&self, g: &Grant, key: &str, spec: &Launch) -> Result<bool> {
-        if g.plan.service_port != Some(PORT)
+        if g.plan.service().is_none()
             || g.plan.max_lease_seconds.is_some()
             || spec.lease_seconds > 3600
             || spec.network != "private"
@@ -91,9 +90,10 @@ impl Writer {
         idle: impl FnOnce(&str) -> bool,
         send: impl FnOnce(&str, &[&str]) -> std::result::Result<Value, Value>,
     ) -> Result<Value> {
-        if !id(task) || g.plan.service_port != Some(PORT) {
+        // The port comes from the reviewed plan alone, never from the request.
+        let Some(port) = g.plan.service().filter(|_| id(task)) else {
             return Err(Error::Denied);
-        }
+        };
         // A lost reply or failed GET consumes the key too. No automatic
         // retries or cached data.
         let key = &key(task);
@@ -122,7 +122,7 @@ impl Writer {
             }
             (host, cid)
         };
-        let result = send(&host, &["fetch", &format!("{cid}@1"), "8080"]).ok();
+        let result = send(&host, &["fetch", &format!("{cid}@1"), &port.to_string()]).ok();
         let text = result
             .as_ref()
             .filter(|r| r["id"] == cid)
@@ -141,7 +141,7 @@ impl Writer {
             return Err(Error::Unknown);
         }
         Ok(
-            json!({"task_id":task,"plan_sha256":g.plan.plan_sha256,"port":PORT,
+            json!({"task_id":task,"plan_sha256":g.plan.plan_sha256,"port":port,
             "untrusted_text":text.ok_or(Error::Unavailable)?}),
         )
     }

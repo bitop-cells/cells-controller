@@ -455,20 +455,25 @@ pub(crate) fn test_task_history(writer: &Writer) {
     extended::exercise(writer);
 }
 
-fn service_grant() -> Grant {
+/// A grant whose digest covers `suffix`, the manifest text after `artifacts`.
+fn plan_grant(agent: &str, runner: &str, suffix: &str) -> Option<Grant> {
     let manifest = format!(
-        r#"{{"revision":"{}","sha256":"{}","runner":"svc-runner","steps":["web.sh"],"artifacts":["out.txt"],"service_port":8080}}"#,
+        r#"{{"revision":"{}","sha256":"{}","runner":"{runner}","steps":["web.sh"],"artifacts":["out.txt"]{suffix}}}"#,
         "2".repeat(40),
         "3".repeat(64)
     );
     let mut plan: Value = serde_json::from_str(&manifest).unwrap();
     plan["project"] = json!("demo");
     plan["plan_sha256"] = json!(hash(manifest.as_bytes()));
-    let g: Grant =
-        parse(json!({"owner":"nick","agent":"svc-agent","expires_at":4102444800_i64,"plan":plan}))
-            .unwrap();
+    parse(json!({"owner":"nick","agent":agent,"expires_at":4102444800_i64,"plan":plan})).ok()
+}
+fn port_grant(agent: &str, runner: &str, port: u16) -> Grant {
+    let g = plan_grant(agent, runner, &format!(r#","service_port":{port}"#)).unwrap();
     assert!(g.valid());
     g
+}
+fn service_grant() -> Grant {
+    port_grant("svc-agent", "svc-runner", 8080)
 }
 
 #[test]
@@ -478,6 +483,55 @@ fn service_permission_is_part_of_the_digest() {
     assert!(!g.valid());
     g.plan.service_port = Some(8081);
     assert!(!g.valid());
+}
+
+#[test]
+fn a_plan_pins_one_unprivileged_port_and_old_digests_are_unchanged() {
+    // Plans reviewed before the port was configurable keep their identity.
+    let offline = plan_grant("svc-agent", "svc-runner", "").unwrap();
+    assert!(offline.valid());
+    assert_eq!(offline.plan.service(), None);
+    assert!(json!(&offline.plan).get("service_port").is_none());
+    assert_eq!(
+        offline.plan.plan_sha256,
+        "333a9ffd1b46db41b10efa5af1b6542dbb1f4868b6bc979705fb8a0a544ed6ed"
+    );
+    assert_eq!(
+        service_grant().plan.plan_sha256,
+        "84bb41352b95963005db3968a536191a76f839e799574f564777aa9d6ac4e54b"
+    );
+    let mut digests = std::collections::BTreeSet::from([offline.plan.plan_sha256]);
+    for port in [1024, 1025, 8080, 8081, 65534, 65535] {
+        let g = port_grant("svc-agent", "svc-runner", port);
+        assert_eq!(g.plan.service(), Some(port));
+        assert_eq!(json!(&g.plan)["service_port"], port);
+        assert!(digests.insert(g.plan.plan_sha256));
+    }
+    // A correct digest cannot approve a privileged port.
+    for port in [0, 1, 80, 443, 1023] {
+        let g = plan_grant(
+            "svc-agent",
+            "svc-runner",
+            &format!(r#","service_port":{port}"#),
+        )
+        .unwrap();
+        assert!(!g.valid());
+        assert_eq!(g.plan.service(), None);
+    }
+    // Exactly one integer: nothing else is even a plan.
+    for bad in [
+        "65536",
+        "-1",
+        "8080.0",
+        "\"8080\"",
+        "[8080]",
+        "[8080,9090]",
+        "null,\"service_port\":8080",
+        "true",
+    ] {
+        let suffix = format!(r#","service_port":{bad}"#);
+        assert!(plan_grant("svc-agent", "svc-runner", &suffix).is_none_or(|g| !g.valid()));
+    }
 }
 /// Every table the inventory reads, plus the audit trails a write would touch.
 fn fingerprint(writer: &Writer) -> String {
@@ -979,5 +1033,218 @@ pub(crate) fn test_task_service(writer: &Writer) {
     assert_eq!(prior.get("service").cloned(), status(lease, "unused"));
     assert_eq!(services(), entry(lease, "consumed"));
     assert_eq!(registration(&pending), status(lease, "consumed"));
+    test_service_ports(writer, &held[0], &services()[0]);
     test_service_overflow(writer);
+}
+
+/// Another reviewed plan pins another port. `existing` is the consumed 8080
+/// entry of `held`, which must neither change nor lend its port.
+fn test_service_ports(writer: &Writer, held: &Arc<Grant>, existing: &Value) {
+    let (agent, runner) = ("port-agent", "port-runner");
+    let g = port_grant(agent, runner, 65535);
+    let task = "5eed".repeat(8);
+    let run = "fedcba9876543210".repeat(2);
+    let cid = format!("c-{}", "1a".repeat(16));
+    let resources = json!({"class":"nano","image":"busybox","ttl":120}).to_string();
+    {
+        let mut db = writer.0.lock().unwrap();
+        db.execute("INSERT INTO tasks(task_id,owner_id,agent,runner,project,revision,plan_sha256,resources,expires_at,deadline,claim_id,run_key,cooperative,state,step)
+         VALUES($1,'nick',$2,$3,'demo',$4,$5,$6::text::jsonb,now()+interval '1 hour',now()+interval '300 seconds',gen_random_uuid(),$7,true,'running','web.sh')",
+         &[&task,&agent,&runner,&g.plan.revision,&g.plan.plan_sha256,&resources,&run]).unwrap();
+        db.execute("INSERT INTO operations(request_id,actor,host,cell_id,verb,state) VALUES ($1,$2,'host',$3,'run','ok')",&[&run,&runner,&cid]).unwrap();
+        db.execute(
+            "INSERT INTO ownership(request_id,actor,host,cell_id) VALUES ($1,$2,'host',$3)",
+            &[&run, &runner, &cid],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO assignments(name,host,id) VALUES ($1,'host',$2)",
+            &[&format!("job-{}", &run[..12]), &cid],
+        )
+        .unwrap();
+    }
+    let lease: i64 = writer
+        .0
+        .lock()
+        .unwrap()
+        .query_one(
+            "SELECT floor(extract(epoch FROM started_at+interval '120 seconds'))::bigint
+             FROM operations WHERE request_id=$1",
+            &[&run],
+        )
+        .unwrap()
+        .get(0);
+    let entry = |port: u16, access: &str| json!({"cell_id":cid,"host":"host","port":port,"expires_at":lease,"access":access});
+    let hint = |grant: &Grant, id: &str| {
+        writer
+            .task(Access::Agent(grant), "GET", &[id], None, json!({}))
+            .map(|t| t.get("service").cloned())
+    };
+    let refused = |grant: &Grant, id: &str| {
+        writer.task_service(
+            grant,
+            id,
+            |_| true,
+            |_, _| panic!("unauthorized request reached the guest"),
+        )
+    };
+    let spec = cells_core::compute::Launch::parse(
+        &format!("job-{}", &run[..12]),
+        &[
+            "--class",
+            "nano",
+            "--ttl",
+            "120",
+            "--image",
+            "busybox",
+            "--network",
+            "private",
+        ],
+    )
+    .unwrap();
+    let before = fingerprint(writer);
+    // A mixed listing reports each plan's own port, in either grant order.
+    let own = Arc::new(port_grant(agent, runner, 65535));
+    let mixed = json!([entry(65535, "unused"), existing]);
+    assert_eq!(existing["port"], 8080);
+    assert_eq!(listed(writer, &[held.clone(), own.clone()]), mixed);
+    assert_eq!(listed(writer, &[own.clone(), held.clone()]), mixed);
+    assert_eq!(
+        listed(writer, std::slice::from_ref(&own)),
+        json!([entry(65535, "unused")])
+    );
+    assert_eq!(
+        listed(writer, std::slice::from_ref(held)),
+        json!([existing])
+    );
+    assert_eq!(
+        hint(&g, &task),
+        Ok(Some(
+            json!({"port":65535,"expires_at":lease,"access":"unused"})
+        ))
+    );
+    assert!(writer.private_launch(&g, &run, &spec).unwrap());
+    // The port belongs to the digest. The same submitter and runner under
+    // any other reviewed port hold a different plan, so no task and no cell.
+    for port in [8080, 1024, 65534] {
+        let other = port_grant(agent, runner, port);
+        assert_ne!(other.plan.plan_sha256, g.plan.plan_sha256);
+        assert_eq!(refused(&other, &task), Err(Error::Unknown));
+        assert_eq!(hint(&other, &task), Err(Error::Unknown));
+        assert_eq!(listed(writer, &[Arc::new(other)]), json!([]));
+        assert!(
+            !writer
+                .private_launch(&port_grant(agent, runner, port), &run, &spec)
+                .unwrap()
+        );
+    }
+    // The 8080 submitter cannot read this task, nor this one that task.
+    assert_eq!(refused(held, &task), Err(Error::Unknown));
+    assert_eq!(hint(held, &task), Err(Error::Unknown));
+    // A privileged or absent port is no service, even beside the right digest.
+    for port in [None, Some(0), Some(80), Some(1023)] {
+        let mut low = port_grant(agent, runner, 65535);
+        low.plan.service_port = port;
+        assert!(!low.valid());
+        assert_eq!(refused(&low, &task), Err(Error::Denied));
+        assert_eq!(hint(&low, &task), Ok(None));
+        assert!(!writer.private_launch(&low, &run, &spec).unwrap());
+        assert_eq!(
+            listed(writer, &[Arc::new(low), held.clone()]),
+            json!([existing])
+        );
+    }
+    let mut expired = port_grant(agent, runner, 65535);
+    expired.expires_at = 1;
+    assert_eq!(refused(&expired, &task), Err(Error::Unknown));
+    assert_eq!(listed(writer, &[Arc::new(expired)]), json!([]));
+    assert_eq!(refused(&g, "not-a-task"), Err(Error::Denied));
+    // No refusal, hint or listing above spent the read or wrote anything.
+    assert_eq!(before, fingerprint(writer));
+    assert_eq!(
+        writer.task_service(&g, &task, |_| false, |_, _| panic!("busy worker contacted")),
+        Err(Error::ServiceBusy)
+    );
+    assert_eq!(before, fingerprint(writer));
+    // Only the approved port is dispatched. Nothing else in the worker's
+    // reply, including a port it names itself, reaches the caller.
+    let result = writer
+        .task_service(
+            &g,
+            &task,
+            |_| true,
+            |host, args| {
+                assert_eq!(host, "host");
+                assert_eq!(args, ["fetch", &format!("{cid}@1"), "65535"]);
+                Ok(json!({"id":cid,"body":"pinned","port":8080,"headers":"hidden"}))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        result,
+        json!({"task_id":task,"plan_sha256":g.plan.plan_sha256,"port":65535,"untrusted_text":"pinned"})
+    );
+    assert_eq!(refused(&g, &task), Err(Error::Conflict));
+    assert_eq!(
+        refused(&port_grant(agent, runner, 8080), &task),
+        Err(Error::Unknown)
+    );
+    assert_eq!(
+        hint(&g, &task),
+        Ok(Some(
+            json!({"port":65535,"expires_at":lease,"access":"consumed"})
+        ))
+    );
+    assert_eq!(
+        listed(writer, &[held.clone(), own.clone()]),
+        json!([entry(65535, "consumed"), existing])
+    );
+    // The lowest port, with a reply for another cell: spent, and no text.
+    let low = Arc::new(port_grant(agent, runner, 1024));
+    let next = "10ca1".repeat(6) + "ab";
+    writer
+        .0
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET task_id=$2,plan_sha256=$3 WHERE task_id=$1",
+            &[&task, &next, &low.plan.plan_sha256],
+        )
+        .unwrap();
+    assert_eq!(refused(&g, &next), Err(Error::Unknown));
+    assert_eq!(listed(writer, std::slice::from_ref(&own)), json!([]));
+    assert_eq!(
+        listed(writer, std::slice::from_ref(&low)),
+        json!([entry(1024, "unused")])
+    );
+    assert_eq!(
+        writer.task_service(
+            &low,
+            &next,
+            |_| true,
+            |_, args| {
+                assert_eq!(args[2], "1024");
+                Ok(json!({"id":"c-other","body":"secret"}))
+            }
+        ),
+        Err(Error::Unavailable)
+    );
+    assert_eq!(refused(&low, &next), Err(Error::Conflict));
+    assert_eq!(
+        listed(writer, &[low, held.clone()]),
+        json!([entry(1024, "consumed"), existing])
+    );
+    let mut db = writer.0.lock().unwrap();
+    let rows = db
+        .query(
+            "SELECT state,host,cell_id FROM operations WHERE actor=$1 AND verb='task-service' ORDER BY seq",
+            &[&agent],
+        )
+        .unwrap();
+    let states: Vec<(String, String, String)> = rows
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2)))
+        .collect();
+    let row = |state: &str| (state.to_owned(), "host".to_owned(), cid.clone());
+    assert_eq!(states, [row("ok"), row("unconfirmed")]);
 }

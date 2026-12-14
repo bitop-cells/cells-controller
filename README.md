@@ -30,8 +30,9 @@ runner. A member can read only their own history. A submitter needs an
 active grant. Neither identity can touch fleet operations. Use a separate
 executor with a persistent journal and a pinned project directory.
 
-Plans omit `service_port` by default. A reviewed plan can bind port 8080
-in the digest for a private, first-boot Cell. Only its submitting agent
+Plans omit `service_port` by default. A reviewed plan can bind exactly one
+integer port from 1024 to 65535 in the digest for a private, first-boot
+Cell. The caller never chooses it. Only its submitting agent
 can request a single audited `GET /` during the active task. The controller
 selects the target and rechecks authority before returning any guest text.
 See the [service contract](https://github.com/bitop-cells/cells-docs/blob/main/API.md#one-use-task-service).

@@ -480,7 +480,7 @@ fn service_grants(roster: &Roster) -> Vec<Arc<pg::tasks::Grant>> {
         .values()
         .filter(|a| a.role == Role::Submitter)
         .filter_map(|a| a.grant.as_ref())
-        .filter(|g| g.plan.service_port == Some(8080) && g.active())
+        .filter(|g| g.plan.service().is_some() && g.active())
         .cloned()
         .collect()
 }

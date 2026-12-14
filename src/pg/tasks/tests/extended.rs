@@ -32,6 +32,7 @@ fn lease_cap_requires_its_own_offline_manifest() {
         r#","max_lease_seconds":3600"#,
         r#","max_lease_seconds":7201"#,
         r#","service_port":8080,"max_lease_seconds":7200"#,
+        r#","service_port":9000,"max_lease_seconds":7200"#,
     ] {
         assert!(!grant(bad).valid());
     }
@@ -149,6 +150,7 @@ pub(super) fn exercise(writer: &Writer) {
         |g: &mut Grant| g.plan.runner = "other".into(),
         |g: &mut Grant| g.plan.plan_sha256 = "a".repeat(64),
         |g: &mut Grant| g.plan.service_port = Some(8080),
+        |g: &mut Grant| g.plan.service_port = Some(9000),
         |g: &mut Grant| g.plan.max_lease_seconds = None,
     ] {
         let mut other = extended();

@@ -42,6 +42,13 @@ fn hex(s: &str, n: usize) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
+impl Plan {
+    /// The one reviewed private service port, bound by the plan digest.
+    /// Privileged ports are never a service, whatever a grant file says.
+    pub fn service(&self) -> Option<u16> {
+        self.service_port.filter(|port| *port >= 1024)
+    }
+}
 impl Grant {
     pub fn active(&self) -> bool {
         SystemTime::now()
@@ -80,7 +87,7 @@ impl Grant {
         };
         matches!(
             (p.service_port, p.max_lease_seconds),
-            (None | Some(8080), None) | (None, Some(7200))
+            (None | Some(1024..), None) | (None, Some(7200))
         ) && label(&self.owner)
             && label(&self.agent)
             && label(&p.runner)
