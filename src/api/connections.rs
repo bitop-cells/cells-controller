@@ -1,9 +1,8 @@
 //! Fixed internal worker commands only. Neither the caller nor a guest
 //! selects a host, Cell, generation, deadline or worker socket.
 use super::*;
-use cells_core::project::{
-    label,
-    network::{Endpoint, Policy, Rule, valid_rules},
+use cells_core::project::network::{
+    ConnectionAction, ConnectionRequest, Endpoint, Policy, valid_rules,
 };
 use pg::projects::Error;
 use std::collections::BTreeSet;
@@ -46,38 +45,28 @@ fn busy_projects_do_not_block_other_withdrawals() {
     assert!(Reservation::enter("runner", "alpha").is_ok());
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Change {
-    name: String,
-    revision: u64,
-    seconds: u64,
-    rules: Vec<Rule>,
+fn reply_body(c: &ConnectionRequest, expires_at: u64) -> Value {
+    json!({"name":c.name,"revision":c.revision,"rules":c.rules,"expires_at":expires_at})
 }
-impl Change {
-    fn valid(&self) -> bool {
-        label(&self.name)
-            && (1..(1_u64 << 53)).contains(&self.revision)
-            && match self.seconds {
-                0 => self.rules.is_empty(),
-                5..=300 => !self.rules.is_empty() && self.rules.len() <= 32,
-                _ => false,
-            }
-    }
-    fn reply(&self, expires_at: u64) -> Value {
-        json!({"name":self.name,"revision":self.revision,"rules":self.rules,"expires_at":expires_at})
-    }
-}
-fn apply(hub: &Hub, actor: &str, owner: &str, key: &str, c: Change) -> Result<Value, Error> {
+fn apply(
+    hub: &Hub,
+    actor: &str,
+    owner: &str,
+    key: &str,
+    c: ConnectionRequest,
+    action: ConnectionAction,
+) -> Result<Value, Error> {
     let _lock = Reservation::enter(actor, &c.name)?;
     let writer = hub.writer.as_ref().ok_or(Error::Unavailable)?;
-    if c.seconds == 0 {
+    if action == ConnectionAction::Withdraw {
         let (open, host) = writer.reserve_disconnect(key, actor, owner, &c.name, c.revision)?;
         let confirmed = hub
             .send(&host, &["project-close", &open])
             .is_ok_and(|v| v["key"] == open && v["active"] == false && v["host"] == host);
         writer.finish_connection(key, Some(&open), confirmed)?;
-        return confirmed.then(|| c.reply(0)).ok_or(Error::Unavailable);
+        return confirmed
+            .then(|| reply_body(&c, 0))
+            .ok_or(Error::Unavailable);
     }
     let project = writer
         .projects(actor, owner)?
@@ -140,7 +129,7 @@ fn apply(hub: &Hub, actor: &str, owner: &str, key: &str, c: Change) -> Result<Va
     }
     writer.finish_connection(key, None, confirmed)?;
     confirmed
-        .then(|| c.reply(expires_at))
+        .then(|| reply_body(&c, expires_at))
         .ok_or(Error::Unavailable)
 }
 
@@ -161,16 +150,16 @@ pub(super) fn serve(
     let Some(key) = key.filter(|k| valid_hex(k)) else {
         return bad();
     };
-    let Ok(c) = serde_json::from_slice::<Change>(body) else {
+    let Ok(c) = serde_json::from_slice::<ConnectionRequest>(body) else {
         return bad();
     };
-    if c.seconds != 0 && !account.project_runner() {
+    let Some(action) = c.action() else {
+        return bad();
+    };
+    if action == ConnectionAction::Open && !account.project_runner() {
         return denied();
     }
-    if !c.valid() {
-        return bad();
-    }
-    match apply(hub, actor, owner, key, c) {
+    match apply(hub, actor, owner, key, c, action) {
         Ok(v) => reply(200, v),
         Err(Error::Invalid) => bad(),
         Err(Error::Denied) => denied(),
