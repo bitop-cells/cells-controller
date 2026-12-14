@@ -21,6 +21,36 @@ PostgreSQL 17.
 cargo test --locked --features pg isolated_postgres_quota_recovery -- --ignored
 ```
 
+## Opt-in two-worker relay
+
+The cross-worker library is exercised by `python3 -B tests/relay.py` and
+the full controller check. It creates disposable identities and binds
+only ephemeral loopback sockets. By default project connections still
+require one worker. To allow one runner to connect two members on different
+workers, set `CELLS_RELAY_RUNNER` to that dedicated runner's label on the
+controller. The runner also needs project approval, both workers need
+the opt-in marker and the matching supervisor and link, and the project
+must have exactly one directed rule. Placement still prefers one worker.
+No host selection or new public port is exposed.
+
+Data connections use a distinct TLS protocol. The controller pairs only
+the exact worker leaves pinned to the current control sessions. A pair
+reserves one of 16 slots, has two seconds to join and expires with the
+policy. Each worker gets a separate 32-byte ticket. The registry drops a pending pair
+when its timer or control session ends. The controller can
+read relayed traffic. Applications needing end-to-end secrecy must do
+their own encryption.
+
+The controller takes fresh worker observations, records both hosts and
+rechecks the ledger before issuing tickets for each stream. Only one split
+grant may be active at a time. Loss of either control session cuts the
+streams. Both workers must confirm withdrawal to release the membership
+hold early. If a reply is missing, request withdrawal with a fresh key or
+wait for expiry and the five-second accounting margin. Before rollback
+withdraw the grant, delete both project guests, remove the markers and
+restore the runner policy. Remove `CELLS_RELAY_RUNNER` to disable the data
+protocol on the existing worker gateway.
+
 ## Delegated tasks
 
 The PG build adds durable task history on startup. Configure
@@ -164,8 +194,8 @@ until the matching supervisor and guest are verified. The existing roster
 does not grant this profile.
 
 `POST /v1/compute/connections` accepts only a project name, revision,
-seconds and an array of directed TCP rules. Each group must fit on one
-worker. An immutable launch record, current assignment, ownership and
+seconds and an array of directed TCP rules. By default each group must fit
+on one worker. The two-worker exception is described above. An immutable launch record, current assignment, ownership and
 current worker observation are required for every member. The controller
 commits a private policy receipt before sending a fixed command on the
 existing worker link. A pending or ambiguous grant blocks membership

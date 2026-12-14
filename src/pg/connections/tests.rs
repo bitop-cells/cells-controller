@@ -414,3 +414,408 @@ pub(super) fn hold_recovery(writer: &Writer) {
     assert!(!is_held(writer));
     assert_eq!(closed_by(writer, &key(12)), None);
 }
+
+/// Split holds for the isolated relay pilot. `split` is a live two-member
+/// policy whose endpoints sit on distinct hosts. Leaves every hold released
+/// and the ledger as the relay check found it.
+pub(super) fn relay_recovery(writer: &Writer, split: &Policy) {
+    let (runner, owner) = (split.runner.as_str(), split.owner.as_str());
+    let (name, revision) = (split.project.name.as_str(), split.project.revision);
+    let now = writer.connection_time().unwrap();
+    let mut p = split.clone();
+    (p.issued_at, p.expires_at) = (now - 1, now + 120);
+    for e in &mut p.endpoints {
+        e.expires_at = now + 600;
+    }
+    let (cell_a, cell_b) = (
+        p.endpoints[0].cell_id.clone(),
+        p.endpoints[1].cell_id.clone(),
+    );
+    let mut hosts = vec![p.endpoints[0].host.clone(), p.endpoints[1].host.clone()];
+    hosts.sort();
+    assert_ne!(hosts[0], hosts[1]);
+    let key = |n: u64| key(200 + n);
+    let sql = |w: &Writer, q: &str, arg: &str| {
+        w.0.lock().unwrap().execute(q, &[&arg]).unwrap();
+    };
+    let release = "UPDATE ownership SET released_at=clock_timestamp() WHERE cell_id=$1";
+    let restore = "UPDATE ownership SET released_at=NULL WHERE cell_id=$1";
+    let stored = |w: &Writer, open: &str| -> (String, Option<Vec<String>>) {
+        let row =
+            w.0.lock()
+                .unwrap()
+                .query_one(
+                    "SELECT host,hosts FROM project_connections WHERE request_id=$1",
+                    &[&open],
+                )
+                .unwrap();
+        (row.get(0), row.get(1))
+    };
+    let split_held = |w: &Writer| {
+        let mut db = w.0.lock().unwrap();
+        let mut tx = db.transaction().unwrap();
+        held(&mut tx, runner, owner, name).unwrap()
+    };
+    let one = |w: &Writer| -> Option<Held> {
+        let (_, all) = w.connections(runner, owner).unwrap();
+        all.into_iter().find(|h| h.name == name)
+    };
+    let receipt = |confirmed: bool| Held {
+        name: name.into(),
+        revision,
+        rules: p.rules.clone(),
+        expires_at: p.expires_at,
+        confirmed,
+    };
+    let retire = ProjectChange {
+        name: name.into(),
+        revision,
+        members: vec![],
+        delete: true,
+    };
+    let count = |w: &Writer| -> i64 {
+        w.0.lock()
+            .unwrap()
+            .query_one(
+                "SELECT (SELECT count(*) FROM operations)+(SELECT count(*) FROM project_connections)",
+                &[],
+            )
+            .unwrap()
+            .get(0)
+    };
+
+    // Each member maps to its own live host; exact membership or nothing.
+    let before = count(writer);
+    let map = writer.relay_hosts(runner, owner, &p.project).unwrap();
+    assert_eq!(map.len(), 2);
+    for e in &p.endpoints {
+        assert_eq!(map.get(&e.cell_id), Some(&e.host));
+    }
+    assert_eq!(
+        writer.relay_hosts(owner, owner, &p.project),
+        Err(Error::Denied)
+    );
+    assert_eq!(
+        writer.relay_hosts("pn-other", owner, &p.project),
+        Err(Error::Denied)
+    );
+    assert_eq!(
+        writer.relay_hosts(runner, "pn-other-owner", &p.project),
+        Err(Error::Denied)
+    );
+    let mut stale = p.project.clone();
+    stale.revision += 1;
+    assert_eq!(
+        writer.relay_hosts(runner, owner, &stale),
+        Err(Error::Denied)
+    );
+    let mut stale = p.project.clone();
+    stale.members[1].name = "c".into();
+    assert_eq!(
+        writer.relay_hosts(runner, owner, &stale),
+        Err(Error::Denied)
+    );
+    let mut stale = p.project.clone();
+    stale.members.pop();
+    assert_eq!(
+        writer.relay_hosts(runner, owner, &stale),
+        Err(Error::Invalid)
+    );
+    sql(writer, release, &cell_b);
+    assert_eq!(
+        writer.relay_hosts(runner, owner, &p.project),
+        Err(Error::Denied)
+    );
+    // A stale member refuses the open and leaves no intent.
+    assert_eq!(writer.reserve_relay(&key(0), &p), Err(Error::Conflict));
+    sql(writer, restore, &cell_b);
+    let moved = "UPDATE assignments SET host='pn-host-c' WHERE id=$1";
+    sql(writer, moved, &cell_b);
+    assert_eq!(
+        writer.relay_hosts(runner, owner, &p.project),
+        Err(Error::Denied)
+    );
+    assert_eq!(writer.reserve_relay(&key(0), &p), Err(Error::Conflict));
+    let back = format!(
+        "UPDATE assignments SET host='{}' WHERE id=$1",
+        p.endpoints[1].host
+    );
+    sql(writer, &back, &cell_b);
+    assert_eq!(writer.relay_hosts(runner, owner, &p.project), Ok(map));
+
+    // A split open needs the split path, and the split path a split policy.
+    assert_eq!(writer.reserve_connection(&key(0), &p), Err(Error::Denied));
+    let mut same = p.clone();
+    same.endpoints[1].host = same.endpoints[0].host.clone();
+    assert_eq!(writer.reserve_relay(&key(0), &same), Err(Error::Denied));
+    let mut swapped = p.clone();
+    swapped.endpoints[0].host = p.endpoints[1].host.clone();
+    swapped.endpoints[1].host = p.endpoints[0].host.clone();
+    assert_eq!(
+        writer.reserve_relay(&key(0), &swapped),
+        Err(Error::Conflict)
+    );
+    let mut generation = p.clone();
+    generation.endpoints[1].generation = 2;
+    assert_eq!(
+        writer.reserve_relay(&key(0), &generation),
+        Err(Error::Conflict)
+    );
+    let mut invalid = p.clone();
+    invalid.rules.clear();
+    assert_eq!(writer.reserve_relay(&key(0), &invalid), Err(Error::Invalid));
+    assert_eq!(writer.reserve_relay("short", &p), Err(Error::Invalid));
+    assert_eq!(state(writer, &key(0)), None);
+    assert_eq!(count(writer), before, "refusals and reads record nothing");
+
+    // A. The split open commits, then the reply and the controller are lost.
+    writer.reserve_relay(&key(1), &p).unwrap();
+    let fresh = reconnect(writer);
+    assert_eq!(state(&fresh, &key(1)).as_deref(), Some("dispatched"));
+    assert_eq!(
+        stored(&fresh, &key(1)),
+        (String::new(), Some(hosts.clone()))
+    );
+    assert_eq!(one(&fresh), Some(receipt(false)));
+    assert_eq!(fresh.reserve_relay(&key(1), &p), Err(Error::Recorded));
+    assert_eq!(fresh.reserve_relay(&key(2), &p), Err(Error::Conflict));
+    assert_eq!(state(&fresh, &key(2)), None);
+    assert_eq!(
+        fresh.change_project(runner, owner, &key(3), &retire),
+        Err(Error::Conflict)
+    );
+    // The single-host close refuses a split row and records nothing.
+    assert_eq!(
+        fresh.reserve_disconnect(&key(4), runner, owner, name, revision),
+        Err(Error::Conflict)
+    );
+    assert_eq!(state(&fresh, &key(4)), None);
+    // Only the hold's own runner, owner, name and revision can withdraw it.
+    for (a, o, n, r) in [
+        ("pn-other", owner, name, revision),
+        (runner, "pn-other-owner", name, revision),
+        (runner, owner, "other", revision),
+        (runner, owner, name, revision + 1),
+    ] {
+        assert_eq!(
+            fresh.reserve_withdrawal(&key(4), a, o, n, r),
+            Err(Error::Conflict)
+        );
+    }
+    assert_eq!(state(&fresh, &key(4)), None);
+    assert_eq!(
+        fresh.reserve_withdrawal(&key(5), runner, owner, name, revision),
+        Ok((key(1), hosts.clone()))
+    );
+    // The single-host finish cannot release it, even when told it closed.
+    assert_eq!(
+        fresh.finish_connection(&key(5), Some(&key(1)), true),
+        Err(Error::Unavailable)
+    );
+    assert_eq!(state(&fresh, &key(5)).as_deref(), Some("dispatched"));
+    assert_eq!(closed_by(&fresh, &key(1)), None);
+    // One of two hosts confirmed: recorded unconfirmed, hold kept.
+    fresh
+        .finish_withdrawal(&key(5), &key(1), &hosts[..1])
+        .unwrap();
+    assert_eq!(state(&fresh, &key(5)).as_deref(), Some("unconfirmed"));
+    assert_eq!(closed_by(&fresh, &key(1)), None);
+    // After another restart the partial close is still open and still fences.
+    let again = reconnect(writer);
+    assert!(split_held(&again));
+    assert_eq!(one(&again), Some(receipt(false)));
+    assert_eq!(
+        again.change_project(runner, owner, &key(3), &retire),
+        Err(Error::Conflict)
+    );
+    assert_eq!(
+        again.reserve_withdrawal(&key(5), runner, owner, name, revision),
+        Err(Error::Recorded)
+    );
+    assert_eq!(
+        again.finish_withdrawal(&key(5), &key(1), &hosts),
+        Err(Error::Unavailable)
+    );
+    assert_eq!(
+        again.reserve_withdrawal(&key(6), runner, owner, name, revision),
+        Ok((key(1), hosts.clone()))
+    );
+    // A foreign or repeated host is refused outright and records nothing.
+    let foreign = [hosts[0].clone(), "pn-host-c".to_owned()];
+    let twice = [hosts[0].clone(), hosts[0].clone()];
+    for bad in [&foreign[..], &twice[..]] {
+        assert_eq!(
+            again.finish_withdrawal(&key(6), &key(1), bad),
+            Err(Error::Invalid)
+        );
+    }
+    assert_eq!(
+        again.finish_withdrawal(&key(99), &key(1), &hosts),
+        Err(Error::Unavailable)
+    );
+    assert_eq!(
+        again.finish_withdrawal(&key(1), &key(1), &hosts),
+        Err(Error::Unavailable)
+    );
+    assert_eq!(state(&again, &key(6)).as_deref(), Some("dispatched"));
+    assert!(split_held(&again));
+    // Every stored host confirmed, in any order, releases the hold once.
+    let reversed = [hosts[1].clone(), hosts[0].clone()];
+    again
+        .finish_withdrawal(&key(6), &key(1), &reversed)
+        .unwrap();
+    assert_eq!(state(writer, &key(6)).as_deref(), Some("ok"));
+    assert_eq!(closed_by(writer, &key(1)), Some(key(6)));
+    assert!(!split_held(writer));
+    assert_eq!(one(writer), None);
+    assert_eq!(
+        writer.finish_withdrawal(&key(6), &key(1), &hosts),
+        Err(Error::Unavailable)
+    );
+    assert_eq!(
+        writer.reserve_withdrawal(&key(7), runner, owner, name, revision),
+        Err(Error::Conflict)
+    );
+    assert_eq!(state(writer, &key(7)), None);
+    // A late finish of the lost open records it without restoring the hold.
+    writer.finish_connection(&key(1), None, true).unwrap();
+    assert!(!split_held(writer));
+    drop((fresh, again));
+
+    // B. Malformed rows, then withdrawal after drift.
+    writer.reserve_relay(&key(8), &p).unwrap();
+    writer.finish_connection(&key(8), None, true).unwrap();
+    assert_eq!(one(writer), Some(receipt(true)));
+    writer
+        .reserve_withdrawal(&key(9), runner, owner, name, revision)
+        .unwrap();
+    let raw = serde_json::to_string(&p).unwrap();
+    let (h0, h1) = (&hosts[0], &hosts[1]);
+    let good = format!(
+        "UPDATE project_connections SET host='',hosts=ARRAY['{h0}','{h1}'],
+         policy='{raw}'::jsonb,expires_at=to_timestamp({}) WHERE request_id=$1",
+        p.expires_at
+    );
+    let local = &p.endpoints[0].host;
+    for bad in [
+        format!("UPDATE project_connections SET hosts=ARRAY['{h1}','{h0}'] WHERE request_id=$1"),
+        format!("UPDATE project_connections SET hosts=ARRAY['{h0}'] WHERE request_id=$1"),
+        format!("UPDATE project_connections SET hosts=ARRAY['{h0}','{h0}','{h1}'] WHERE request_id=$1"),
+        format!("UPDATE project_connections SET hosts=ARRAY['{h0}','{h1}','pn-host-c'] WHERE request_id=$1"),
+        format!("UPDATE project_connections SET hosts=ARRAY['{h0}','pn-host-c'] WHERE request_id=$1"),
+        format!("UPDATE project_connections SET hosts=ARRAY['{h0}',NULL] WHERE request_id=$1"),
+        "UPDATE project_connections SET hosts='{}' WHERE request_id=$1".to_owned(),
+        // A split row posing as a same-host one, with or without a host.
+        "UPDATE project_connections SET hosts=NULL WHERE request_id=$1".to_owned(),
+        format!("UPDATE project_connections SET hosts=NULL,host='{h0}' WHERE request_id=$1"),
+        format!("UPDATE project_connections SET host='{h0}' WHERE request_id=$1"),
+        // The stored policy no longer crosses hosts, or names another host.
+        format!(
+            "UPDATE project_connections SET policy=jsonb_set(policy,'{{endpoints,1,host}}','\"{local}\"') WHERE request_id=$1"
+        ),
+        "UPDATE project_connections SET policy=jsonb_set(policy,'{endpoints,1,host}','\"pn-host-c\"') WHERE request_id=$1".to_owned(),
+        "UPDATE project_connections SET policy=jsonb_set(policy,'{runner}','\"pn-other\"') WHERE request_id=$1".to_owned(),
+        "UPDATE project_connections SET expires_at=expires_at+interval '1 second' WHERE request_id=$1".to_owned(),
+    ] {
+        sql(writer, &bad, &key(8));
+        assert_eq!(
+            writer.connections(runner, owner),
+            Err(Error::Unavailable),
+            "{bad}"
+        );
+        assert_eq!(
+            writer.reserve_withdrawal(&key(10), runner, owner, name, revision),
+            Err(Error::Unavailable),
+            "{bad}"
+        );
+        for confirmed in [&hosts[..], &hosts[..1], &[]] {
+            assert_eq!(
+                writer.finish_withdrawal(&key(9), &key(8), confirmed),
+                Err(Error::Unavailable),
+                "{bad}"
+            );
+        }
+        assert_eq!(state(writer, &key(10)), None, "{bad}");
+        assert_eq!(state(writer, &key(9)).as_deref(), Some("dispatched"));
+        assert!(split_held(writer));
+        sql(writer, &good, &key(8));
+        assert_eq!(one(writer), Some(receipt(true)), "{bad}");
+    }
+    // A member released and another moved: the stored hosts still answer.
+    sql(writer, release, &cell_b);
+    sql(writer, moved, &cell_a);
+    assert_eq!(writer.relay_policy_current(runner, owner, &p), Ok(false));
+    assert!(writer.relay_hosts(runner, owner, &p.project).is_err());
+    assert_eq!(one(writer), Some(receipt(true)));
+    assert_eq!(
+        writer.reserve_disconnect(&key(10), runner, owner, name, revision),
+        Err(Error::Conflict)
+    );
+    assert_eq!(
+        writer.reserve_withdrawal(&key(10), runner, owner, name, revision),
+        Ok((key(8), hosts.clone()))
+    );
+    // No host confirmed, then only the other host: both stay unconfirmed.
+    writer.finish_withdrawal(&key(9), &key(8), &[]).unwrap();
+    writer
+        .finish_withdrawal(&key(10), &key(8), &hosts[1..])
+        .unwrap();
+    for k in [key(9), key(10)] {
+        assert_eq!(state(writer, &k).as_deref(), Some("unconfirmed"));
+    }
+    assert_eq!(closed_by(writer, &key(8)), None);
+    assert_eq!(one(writer), Some(receipt(true)));
+    assert_eq!(
+        writer.change_project(runner, owner, &key(3), &retire),
+        Err(Error::Conflict)
+    );
+    assert_eq!(
+        writer.reserve_withdrawal(&key(11), runner, owner, name, revision),
+        Ok((key(8), hosts.clone()))
+    );
+    writer.finish_withdrawal(&key(11), &key(8), &hosts).unwrap();
+    assert_eq!(closed_by(writer, &key(8)), Some(key(11)));
+    assert!(!split_held(writer));
+    assert_eq!(one(writer), None);
+    sql(writer, restore, &cell_b);
+    let back = format!("UPDATE assignments SET host='{local}' WHERE id=$1");
+    sql(writer, &back, &cell_a);
+    assert_eq!(writer.relay_policy_current(runner, owner, &p), Ok(true));
+
+    // C. The same calls on a same-host row target exactly its one host.
+    let project = current(writer);
+    let now = writer.connection_time().unwrap();
+    let q = policy(&project, now - 1, now + 120);
+    let host = [HOST.to_owned()];
+    assert_eq!(writer.reserve_relay(&key(12), &q), Err(Error::Denied));
+    writer.reserve_connection(&key(12), &q).unwrap();
+    assert_eq!(stored(writer, &key(12)), (HOST.into(), None));
+    assert_eq!(
+        writer.reserve_withdrawal(&key(13), RUNNER, OWNER, NAME, project.revision),
+        Ok((key(12), host.to_vec()))
+    );
+    writer.finish_withdrawal(&key(13), &key(12), &[]).unwrap();
+    assert_eq!(state(writer, &key(13)).as_deref(), Some("unconfirmed"));
+    assert!(is_held(writer));
+    let elsewhere = "UPDATE project_connections SET host='hc-elsewhere' WHERE request_id=$1";
+    sql(writer, elsewhere, &key(12));
+    assert_eq!(
+        writer.reserve_withdrawal(&key(14), RUNNER, OWNER, NAME, project.revision),
+        Err(Error::Unavailable)
+    );
+    assert_eq!(state(writer, &key(14)), None);
+    let home = "UPDATE project_connections SET host='hc-host' WHERE request_id=$1";
+    sql(writer, home, &key(12));
+    writer
+        .reserve_withdrawal(&key(14), RUNNER, OWNER, NAME, project.revision)
+        .unwrap();
+    assert_eq!(
+        writer.finish_withdrawal(&key(14), &key(12), &["hc-elsewhere".to_owned()]),
+        Err(Error::Invalid)
+    );
+    assert!(is_held(writer));
+    writer.finish_withdrawal(&key(14), &key(12), &host).unwrap();
+    assert_eq!(closed_by(writer, &key(12)), Some(key(14)));
+    assert!(!is_held(writer));
+    assert_eq!(listed(writer), None);
+}

@@ -2,6 +2,8 @@
 //! distinct pinned client certificate per Host. Identities never come from JSON.
 #[cfg(feature = "pg")]
 mod api;
+#[cfg(feature = "pg")]
+mod gateway;
 use cells_controller::router::Router;
 use cells_core::link::{self, Server};
 use serde_json::{Value, json};
@@ -20,6 +22,8 @@ use std::{
 
 type Reply = Result<Value, Value>;
 struct Session {
+    #[cfg(feature = "pg")]
+    control: Option<cells_controller::relay::Control>,
     tx: SyncSender<Job>,
     waiting: bool,
 }
@@ -255,6 +259,22 @@ impl Hub {
         reply
     }
     fn agent(&self, alias: &str, mut conn: Server) -> io::Result<()> {
+        #[cfg(feature = "pg")]
+        let control = if gateway::enabled().is_some() {
+            let index = self
+                .hosts
+                .iter()
+                .position(|h| h == alias)
+                .ok_or_else(|| fail("unknown host"))?;
+            Some(cells_controller::relay::Control::bind(
+                &self.credentials,
+                alias,
+                &self.pins[index],
+                &conn,
+            )?)
+        } else {
+            None
+        };
         let (tx, rx) = mpsc::sync_channel::<Job>(1);
         let mut sequence = 0u64;
         let mut exchange = |args: &[String], read_timeout: Duration| -> io::Result<Reply> {
@@ -277,7 +297,15 @@ impl Hub {
             if sessions.contains_key(alias) {
                 return Err(fail("duplicate host session"));
             }
-            sessions.insert(alias.to_owned(), Session { tx, waiting: false });
+            sessions.insert(
+                alias.to_owned(),
+                Session {
+                    #[cfg(feature = "pg")]
+                    control,
+                    tx,
+                    waiting: false,
+                },
+            );
         }
         eprintln!("connected {alias}: authenticated hybrid TLS 1.3");
         let started = Instant::now();
@@ -332,7 +360,12 @@ impl Hub {
             }
             Ok(())
         })();
-        self.sessions.lock().unwrap().remove(alias);
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            sessions.remove(alias);
+            #[cfg(feature = "pg")]
+            gateway::worker_lost(alias);
+        }
         eprintln!("disconnected {alias}");
         result
     }
@@ -373,8 +406,21 @@ fn serve(listener: TcpListener, hub: Arc<Hub>, gateway: bool) -> io::Result<()> 
         }
         let guard = active.clone();
         let hub = hub.clone();
-        thread::spawn(move || {
+        let _ = thread::Builder::new().spawn(move || {
             let _guard = guard;
+            #[cfg(feature = "pg")]
+            if gateway && gateway::enabled().is_some() {
+                if let Ok((conn, cert)) = link::gateway_server(&hub.credentials)
+                    .and_then(|cfg| link::gateway_accept(cfg, socket))
+                {
+                    if conn.conn.alpn_protocol() == Some(link::DATA_PROTOCOL) {
+                        let _ = gateway::data(&hub, conn, &cert);
+                    } else {
+                        let _ = hub.serve(conn, cert, true);
+                    }
+                }
+                return;
+            }
             if let Ok((conn, cert)) =
                 link::server(&hub.credentials).and_then(|config| link::accept(config, socket))
             {
@@ -433,7 +479,12 @@ mod tests {
     #[test]
     fn advisory_inspect_skips_busy_workers_and_preserves_the_queue() {
         let (tx, rx) = mpsc::sync_channel(1);
-        let mut session = Session { tx, waiting: false };
+        let mut session = Session {
+            #[cfg(feature = "pg")]
+            control: None,
+            tx,
+            waiting: false,
+        };
         let job = |bounded| {
             Job::new(
                 &["inspect"],
@@ -458,7 +509,12 @@ mod tests {
     #[test]
     fn task_fetch_queues_once_with_a_short_deadline_and_bounded_link_read() {
         let (tx, rx) = mpsc::sync_channel(1);
-        let mut session = Session { tx, waiting: false };
+        let mut session = Session {
+            #[cfg(feature = "pg")]
+            control: None,
+            tx,
+            waiting: false,
+        };
         let now = Instant::now();
         let fetch = ["fetch", "cell@1", "8080"];
         let (job, wait) = Job::new(&fetch, true, mpsc::sync_channel(1).0, now);

@@ -3,6 +3,8 @@ pub mod fleet;
 #[cfg(feature = "pg")]
 pub mod pg;
 pub mod rejection;
+#[cfg(feature = "pg")]
+pub mod relay;
 pub mod router;
 pub mod sites;
 pub mod store;

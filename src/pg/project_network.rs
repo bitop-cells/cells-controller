@@ -55,6 +55,63 @@ impl Writer {
             .snapshot(|tx| verify(tx, actor, owner, host, policy))
             .map_err(|_| Error::Unavailable)
     }
+
+    /// Verify a cross-worker relay `policy` for the isolated pilot against one
+    /// read-only repeatable-read snapshot of the primary ledger.
+    ///
+    /// Applies every invariant of [`Writer::project_network_current`], except
+    /// that each endpoint is checked against its own exact assigned host
+    /// instead of one shared host, and at least one rule must join members on
+    /// distinct hosts. A same-host policy is refused here; use
+    /// `project_network_current` for it. Performs no writes.
+    ///
+    /// As with the same-host check, `Ok(true)` confirms ledger consistency
+    /// only. Callers MUST still verify every endpoint against a fresh trusted
+    /// observation from that endpoint's own worker before permitting traffic.
+    pub fn relay_policy_current(
+        &self,
+        actor: &str,
+        owner: &str,
+        policy: &Policy,
+    ) -> Result<bool, Error> {
+        if !policy.valid()
+            || actor != policy.runner
+            || owner != policy.owner
+            || !crosses_hosts(policy)
+        {
+            return Ok(false);
+        }
+        self.1
+            .snapshot(|tx| verify_hosts(tx, actor, owner, None, policy))
+            .map_err(|_| Error::Unavailable)
+    }
+}
+
+/// Whether at least one rule joins two members whose endpoints name distinct
+/// hosts. A member or endpoint that cannot be resolved uniquely fails closed.
+pub(super) fn crosses_hosts(policy: &Policy) -> bool {
+    let host = |name: &str| {
+        let mut members = policy.project.members.iter().filter(|m| m.name == name);
+        let (Some(member), None) = (members.next(), members.next()) else {
+            return None;
+        };
+        let mut endpoints = policy
+            .endpoints
+            .iter()
+            .filter(|e| e.cell_id == member.cell_id);
+        match (endpoints.next(), endpoints.next()) {
+            (Some(endpoint), None) => Some(endpoint.host.as_str()),
+            _ => None,
+        }
+    };
+    let mut crossing = false;
+    for rule in &policy.rules {
+        let (Some(from), Some(to)) = (host(&rule.from), host(&rule.to)) else {
+            return false;
+        };
+        crossing |= from != to;
+    }
+    crossing
 }
 
 pub(super) fn verify(
@@ -62,6 +119,32 @@ pub(super) fn verify(
     actor: &str,
     owner: &str,
     host: &str,
+    policy: &Policy,
+) -> Result<bool, super::tasks::Error> {
+    verify_hosts(tx, actor, owner, Some(host), policy)
+}
+
+/// The relay check of [`Writer::relay_policy_current`] inside the caller's
+/// own transaction, as [`verify`] is for one host.
+pub(super) fn verify_relay(
+    tx: &mut Transaction<'_>,
+    actor: &str,
+    owner: &str,
+    policy: &Policy,
+) -> Result<bool, super::tasks::Error> {
+    if !crosses_hosts(policy) {
+        return Ok(false);
+    }
+    verify_hosts(tx, actor, owner, None, policy)
+}
+
+/// With `host`, every endpoint must be assigned to that one host. Without it,
+/// each endpoint must be assigned to the exact host it names.
+fn verify_hosts(
+    tx: &mut Transaction<'_>,
+    actor: &str,
+    owner: &str,
+    host: Option<&str>,
     policy: &Policy,
 ) -> Result<bool, super::tasks::Error> {
     let cells = sandboxes::assigned_ids(tx, actor, false)?;
@@ -91,7 +174,9 @@ pub(super) fn verify(
         return Ok(false);
     }
     for endpoint in &policy.endpoints {
-        if !endpoint_current(tx, actor, host, endpoint, policy.issued_at)? {
+        let host = host.unwrap_or(endpoint.host.as_str());
+        if endpoint.host != host || !endpoint_current(tx, actor, host, endpoint, policy.issued_at)?
+        {
             return Ok(false);
         }
     }
@@ -574,6 +659,14 @@ pub(super) fn test_project_network(writer: &Writer, ledger: &mut super::Ledger) 
         writer.project_network_current(runner, owner, &split_policy),
         Ok(false)
     );
+    relay(
+        writer,
+        &split_policy,
+        launch,
+        lifecycle,
+        &ledger_counts,
+        &db_now,
+    );
     // An assignment that moved to another host fails verification immediately.
     writer
         .0
@@ -1029,4 +1122,254 @@ pub(super) fn test_project_network(writer: &Writer, ledger: &mut super::Ledger) 
         before_checks,
         "verification must never mutate the ledger"
     );
+}
+
+/// Cross-worker relay pilot coverage. `split` is a live two-member policy with
+/// `a` on one host and `b` on another, already refused by the same-host check.
+#[cfg(test)]
+fn relay(
+    writer: &Writer,
+    split: &Policy,
+    launch: impl Fn(&str, u64, &str, &str, Option<&str>, bool),
+    lifecycle: impl Fn(&str, u64, &str, &str, &str, &str),
+    ledger_counts: &dyn Fn() -> [i64; 7],
+    db_now: &dyn Fn() -> u64,
+) {
+    use cells_core::project::{Member, Project, ProjectChange, network::Rule};
+
+    let (runner, owner) = (split.runner.as_str(), split.owner.as_str());
+    let (host_a, host_b) = (
+        split.endpoints[0].host.clone(),
+        split.endpoints[1].host.clone(),
+    );
+    let (cell_a, cell_b) = (
+        split.endpoints[0].cell_id.clone(),
+        split.endpoints[1].cell_id.clone(),
+    );
+    assert_ne!(host_a, host_b);
+    let relay = |p: &Policy| writer.relay_policy_current(&p.runner, &p.owner, p);
+    let set_host = |cid: &str, host: &str| {
+        writer
+            .0
+            .lock()
+            .unwrap()
+            .execute("UPDATE assignments SET host=$2 WHERE id=$1", &[&cid, &host])
+            .unwrap();
+    };
+    let forget = |op_id: u64| {
+        writer
+            .0
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM operations WHERE request_id=$1",
+                &[&format!("{:032x}", 0x6b000 + op_id)],
+            )
+            .unwrap();
+    };
+
+    // Split holds, withdrawal and recovery; leaves every hold released.
+    super::connections::test_relay(writer, split);
+
+    // Happy path is read-only, and the same-host API still refuses it.
+    let before = ledger_counts();
+    assert_eq!(relay(split), Ok(true));
+    assert_eq!(
+        writer.project_network_current(runner, owner, split),
+        Ok(false)
+    );
+    let mut reordered = split.clone();
+    reordered.project.members.reverse();
+    reordered.endpoints.reverse();
+    assert_eq!(relay(&reordered), Ok(true));
+
+    // Principals must match the policy exactly.
+    assert_eq!(
+        writer.relay_policy_current("pn-other", owner, split),
+        Ok(false)
+    );
+    assert_eq!(
+        writer.relay_policy_current(runner, "pn-other-owner", split),
+        Ok(false)
+    );
+    assert_eq!(
+        writer.relay_policy_current("operator", owner, split),
+        Ok(false)
+    );
+
+    // Each endpoint is held to its own exact assigned host.
+    let mut swapped = split.clone();
+    swapped.endpoints[0].host = host_b.clone();
+    swapped.endpoints[1].host = host_a.clone();
+    assert_eq!(relay(&swapped), Ok(false));
+    let mut unknown = split.clone();
+    unknown.endpoints[1].host = "pn-host-c".into();
+    assert_eq!(relay(&unknown), Ok(false));
+    // A same-host policy is not a relay policy, whichever host it names.
+    for host in [&host_a, &host_b] {
+        let mut same = split.clone();
+        for e in &mut same.endpoints {
+            e.host = host.clone();
+        }
+        assert_eq!(relay(&same), Ok(false));
+    }
+
+    // Shape, lease window, generation and revision checks still apply.
+    let mut bad_port = split.clone();
+    bad_port.rules[0].port = 3128;
+    assert_eq!(relay(&bad_port), Ok(false));
+    let mut no_rules = split.clone();
+    no_rules.rules.clear();
+    assert_eq!(relay(&no_rules), Ok(false));
+    let mut future = split.clone();
+    future.issued_at += 30;
+    assert_eq!(relay(&future), Ok(false));
+    let mut expired = split.clone();
+    expired.issued_at -= 60;
+    expired.expires_at = split.issued_at - 1;
+    assert_eq!(relay(&expired), Ok(false));
+    let mut generation = split.clone();
+    generation.endpoints[1].generation = 2;
+    assert_eq!(relay(&generation), Ok(false));
+    let mut revision = split.clone();
+    revision.project.revision = 2;
+    assert_eq!(relay(&revision), Ok(false));
+    let mut renamed = split.clone();
+    renamed.project.members[1].name = "c".into();
+    renamed.rules[0].to = "c".into();
+    assert_eq!(relay(&renamed), Ok(false));
+
+    // The remote endpoint moving to the local host, or anywhere else, refuses.
+    set_host(&cell_b, &host_a);
+    assert_eq!(relay(split), Ok(false));
+    set_host(&cell_b, "pn-host-c");
+    assert_eq!(relay(split), Ok(false));
+    set_host(&cell_b, &host_b);
+    assert_eq!(relay(split), Ok(true));
+    assert_eq!(ledger_counts(), before, "relay checks must not write");
+
+    // Lifecycle on either worker refuses, including one routed to the wrong host.
+    for (op_id, verb, state, cid, host) in [
+        (300, "stop", "dispatched", &cell_b, &host_b),
+        (301, "start", "unconfirmed", &cell_b, &host_b),
+        (302, "delete", "dispatched", &cell_b, &host_b),
+        (303, "stop", "unconfirmed", &cell_a, &host_a),
+        (304, "stop", "dispatched", &cell_b, &host_a),
+    ] {
+        lifecycle(runner, op_id, verb, host, cid, state);
+        assert_eq!(relay(split), Ok(false), "{verb}/{state} must refuse");
+        forget(op_id);
+        assert_eq!(relay(split), Ok(true));
+    }
+
+    // At least one rule must cross hosts; same-host rules may ride along.
+    let actor = "pn-relay";
+    let cell = |n: u64| format!("c-{:032x}", 0x6c000 + n);
+    let member = |name: &str, n: u64| Member {
+        name: name.into(),
+        cell_id: cell(n),
+    };
+    let rule = |from: &str, to: &str, port: u16| Rule {
+        from: from.into(),
+        to: to.into(),
+        port,
+    };
+    launch(actor, 40, "run", &host_a, Some("project"), true);
+    launch(actor, 41, "run", &host_a, Some("project"), true);
+    launch(actor, 42, "run", &host_b, Some("project"), true);
+    launch(actor, 43, "run", &host_b, Some("internet"), true);
+    let change = |op_id: u64, name: &str, revision: u64, members: Vec<Member>, delete: bool| {
+        writer
+            .change_project(
+                actor,
+                owner,
+                &format!("{:032x}", 0x6b000 + op_id),
+                &ProjectChange {
+                    name: name.into(),
+                    revision,
+                    members,
+                    delete,
+                },
+            )
+            .unwrap();
+    };
+    change(
+        310,
+        "relay",
+        0,
+        vec![member("web", 40), member("api", 41), member("db", 42)],
+        false,
+    );
+    let t = db_now();
+    let tri = |rules: Vec<Rule>| Policy {
+        owner: owner.into(),
+        runner: actor.into(),
+        project: Project {
+            name: "relay".into(),
+            revision: 1,
+            members: vec![member("web", 40), member("api", 41), member("db", 42)],
+        },
+        issued_at: t,
+        expires_at: t + 120,
+        endpoints: [(40, &host_a), (41, &host_a), (42, &host_b)]
+            .into_iter()
+            .map(|(n, host)| Endpoint {
+                cell_id: cell(n),
+                host: host.clone(),
+                generation: 1,
+                expires_at: t + 180,
+            })
+            .collect(),
+        rules,
+    };
+    let before = ledger_counts();
+    assert_eq!(relay(&tri(vec![rule("web", "api", 8000)])), Ok(false));
+    assert_eq!(relay(&tri(vec![rule("api", "db", 5432)])), Ok(true));
+    let mixed = tri(vec![rule("web", "api", 8000), rule("api", "db", 5432)]);
+    assert_eq!(relay(&mixed), Ok(true));
+    assert_eq!(
+        writer.project_network_current(actor, owner, &mixed),
+        Ok(false)
+    );
+    // An endpoint no rule touches is still held to its own host.
+    let mut idle = tri(vec![rule("api", "db", 5432)]);
+    idle.endpoints[0].host = host_b.clone();
+    assert_eq!(relay(&idle), Ok(false));
+    assert_eq!(ledger_counts(), before, "relay checks must not write");
+
+    // The remote member must carry the explicit project network opt-in.
+    change(311, "relay", 1, Vec::new(), true);
+    change(
+        312,
+        "optin",
+        0,
+        vec![member("api", 41), member("db", 43)],
+        false,
+    );
+    let t = db_now();
+    let optin = Policy {
+        owner: owner.into(),
+        runner: actor.into(),
+        project: Project {
+            name: "optin".into(),
+            revision: 1,
+            members: vec![member("api", 41), member("db", 43)],
+        },
+        issued_at: t,
+        expires_at: t + 120,
+        endpoints: [(41, &host_a), (43, &host_b)]
+            .into_iter()
+            .map(|(n, host)| Endpoint {
+                cell_id: cell(n),
+                host: host.clone(),
+                generation: 1,
+                expires_at: t + 180,
+            })
+            .collect(),
+        rules: vec![rule("api", "db", 5432)],
+    };
+    assert_eq!(relay(&optin), Ok(false));
+    change(313, "optin", 1, Vec::new(), true);
+    // A retired project refuses.
+    assert_eq!(relay(&mixed), Ok(false));
 }

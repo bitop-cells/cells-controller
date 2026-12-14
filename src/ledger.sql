@@ -172,3 +172,7 @@ CREATE TABLE IF NOT EXISTS project_connections (
 );
 CREATE INDEX IF NOT EXISTS project_connections_pending
  ON project_connections(actor,owner,name,expires_at) WHERE closed_by IS NULL;
+-- Isolated relay pilot: a split grant names every participating host here,
+-- sorted, and leaves host empty so a same-host reader fails closed. NULL on
+-- same-host rows. A split grant closes only when every named host confirms.
+ALTER TABLE project_connections ADD COLUMN IF NOT EXISTS hosts text[];

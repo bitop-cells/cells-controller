@@ -71,11 +71,20 @@ fn apply(
     let _lock = Reservation::enter(actor, &c.name)?;
     let writer = hub.writer.as_ref().ok_or(Error::Unavailable)?;
     if action == ConnectionAction::Withdraw {
-        let (open, host) = writer.reserve_disconnect(key, actor, owner, &c.name, c.revision)?;
-        let confirmed = hub
-            .send(&host, &["project-close", &open])
-            .is_ok_and(|v| v["key"] == open && v["active"] == false && v["host"] == host);
-        writer.finish_connection(key, Some(&open), confirmed)?;
+        let (open, hosts) = writer.reserve_withdrawal(key, actor, owner, &c.name, c.revision)?;
+        gateway::remove(&open)?;
+        // Always attempt every worker, including after the first failure.
+        let closed: Vec<_> = hosts
+            .iter()
+            .filter(|host| {
+                hub.send(host, &["project-close", &open]).is_ok_and(|v| {
+                    v["key"] == open && v["active"] == false && v["host"] == host.as_str()
+                })
+            })
+            .cloned()
+            .collect();
+        let confirmed = closed == hosts;
+        writer.finish_withdrawal(key, &open, &closed)?;
         return confirmed
             .then(|| reply_body(&c, 0))
             .ok_or(Error::Unavailable);
@@ -88,14 +97,24 @@ fn apply(
     if !valid_rules(&project, &c.rules) {
         return Err(Error::Invalid);
     }
-    let host = writer.connection_host(actor, owner, &project)?;
+    let assignments = writer.relay_hosts(actor, owner, &project)?;
+    let hosts: BTreeSet<_> = assignments.values().collect();
+    let split = hosts.len() > 1;
+    if split
+        && (gateway::enabled().as_deref() != Some(actor)
+            || project.members.len() != 2
+            || c.rules.len() != 1)
+    {
+        return Err(Error::Conflict);
+    }
     let mut endpoints = Vec::new();
     for member in &project.members {
+        let host = assignments.get(&member.cell_id).ok_or(Error::Denied)?;
         let v = hub
-            .send(&host, &["status", &member.cell_id])
+            .send(host, &["status", &member.cell_id])
             .map_err(|_| Error::Unavailable)?;
         if v["id"] != member.cell_id
-            || v["host"] != host
+            || v["host"] != host.as_str()
             || v["state"] != "running"
             || v["network"] != "project"
             || v["image"] != "ubuntu:24.04"
@@ -129,17 +148,30 @@ fn apply(
         return Err(Error::Conflict);
     }
     let raw = serde_json::to_string(&p).map_err(|_| Error::Unavailable)?;
-    writer.reserve_connection(key, &p)?;
-    let confirmed = hub
-        .send(&host, &["project-open", key, &raw])
-        .is_ok_and(|v| v["key"] == key && v["active"] == true && v["host"] == host)
-        && writer.project_network_current(actor, owner, &p) == Ok(true);
-    if !confirmed {
-        // Best effort only. Retain the hold until a separately recorded
-        // close is confirmed or the worker deadline has passed.
-        let _ = hub.send(&host, &["project-close", key]);
+    let verb = if split {
+        writer.reserve_relay(key, &p)?;
+        "project-split"
+    } else {
+        writer.reserve_connection(key, &p)?;
+        "project-open"
+    };
+    let confirmed = hosts.iter().all(|host| {
+        hub.send(host, &[verb, key, &raw])
+            .is_ok_and(|v| v["key"] == key && v["active"] == true && v["host"] == host.as_str())
+    }) && if split {
+        gateway::install(hub, key, &p).is_ok()
+    } else {
+        writer.project_network_current(actor, owner, &p) == Ok(true)
+    };
+    let finish = writer.finish_connection(key, None, confirmed);
+    if !confirmed || finish.is_err() {
+        gateway::remove(key)?;
+        // A lost reply keeps the hold until a recorded close or expiry.
+        for host in hosts {
+            let _ = hub.send(host, &["project-close", key]);
+        }
     }
-    writer.finish_connection(key, None, confirmed)?;
+    finish?;
     confirmed
         .then(|| reply_body(&c, expires_at))
         .ok_or(Error::Unavailable)
