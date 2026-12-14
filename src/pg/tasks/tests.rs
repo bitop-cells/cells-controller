@@ -2,6 +2,7 @@ use super::*;
 use std::sync::Arc;
 
 mod extended;
+mod peers;
 
 pub(crate) fn test_task_history(writer: &Writer) {
     let mut g: Grant = parse(
@@ -1035,6 +1036,7 @@ pub(crate) fn test_task_service(writer: &Writer) {
     assert_eq!(registration(&pending), status(lease, "consumed"));
     test_service_ports(writer, &held[0], &services()[0]);
     test_service_overflow(writer);
+    peers::exercise(writer);
 }
 
 /// Another reviewed plan pins another port. `existing` is the consumed 8080

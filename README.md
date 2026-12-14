@@ -137,3 +137,26 @@ This includes host pins and pool filters. Pass `--arch arm64 --network none`
 to target an ARM worker. Placement preview uses the default architecture.
 The controller tags ARM launches after site selection. The ARM worker
 rejects untagged launches and network modes other than none.
+
+## Private service rollout
+
+Upgrade the controller, console, portal, submitter and executor before
+approving any port other than 8080. Before a downgrade, drain those jobs,
+verify deletion and retire the grants. Older controllers reject the entire
+grant file and older consoles reject a mixed-port inventory.
+
+### Isolated peer experiment
+
+The PostgreSQL fixture alone installs `src/pg/tasks/peer.sql`. There is no
+peer API, worker listener or live peer grant. Trusted test code approves
+one direction between two specific tasks under independently verified
+plans in one project. The destination has **one read total**. A peer
+request and its submitting agent compete for the same key. After dispatch,
+failure or loss of either endpoint consumes that read.
+
+The test exercises DNS registration, withdrawal, paired observations and
+the audit record. A restart loses in-memory permits. The durable receipt
+prevents reissue for that destination. A busy writer can delay a revocation
+receipt, so retry recording it after local denial. A future live integration
+needs authenticated worker observations of the originating TAP, control of
+query rates and a release procedure for the separate approval table.

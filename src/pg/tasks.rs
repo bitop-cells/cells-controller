@@ -676,6 +676,7 @@ fn dispatch(
     }
 }
 mod inventory;
+pub mod peer;
 mod report;
 mod service;
 

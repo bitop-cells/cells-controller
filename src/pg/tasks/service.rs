@@ -90,6 +90,17 @@ impl Writer {
         idle: impl FnOnce(&str) -> bool,
         send: impl FnOnce(&str, &[&str]) -> std::result::Result<Value, Value>,
     ) -> Result<Value> {
+        self.service_read(g, task, None, idle, send)
+    }
+
+    pub(super) fn service_read(
+        &self,
+        g: &Grant,
+        task: &str,
+        peer: Option<&super::peer::Permit<'_>>,
+        idle: impl FnOnce(&str) -> bool,
+        send: impl FnOnce(&str, &[&str]) -> std::result::Result<Value, Value>,
+    ) -> Result<Value> {
         // The port comes from the reviewed plan alone, never from the request.
         let Some(port) = g.plan.service().filter(|_| id(task)) else {
             return Err(Error::Denied);
@@ -100,6 +111,11 @@ impl Writer {
         let (host, cid) = {
             let mut db = self.0.lock().map_err(|_| Error::Unavailable)?;
             let (host, cid) = destination(&mut db, g, task)?.ok_or(Error::Unknown)?;
+            if let Some(permit) = peer
+                && !permit.current(&mut db, &host, &cid)?
+            {
+                return Err(Error::Unknown);
+            }
             // Avoid recording an attempt on an already busy or disconnected
             // host. After the insert the key is consumed, even on a timeout.
             if !idle(&host) {
@@ -112,10 +128,13 @@ impl Writer {
                 }
                 return Err(Error::ServiceBusy);
             }
+            let (verb, actor) = peer.map_or(("task-service", g.agent.as_str()), |p| {
+                ("peer-service", p.agent())
+            });
             let inserted = db.execute(
                 "INSERT INTO operations(request_id,verb,host,cell_id,state,actor)
-                VALUES ($1,'task-service',$2,$3,'dispatched',$4) ON CONFLICT DO NOTHING",
-                &[&key, &host, &cid, &g.agent],
+                VALUES ($1,$5,$2,$3,'dispatched',$4) ON CONFLICT DO NOTHING",
+                &[&key, &host, &cid, &actor, &verb],
             )?;
             if inserted != 1 {
                 return Err(Error::Conflict);
@@ -129,7 +148,8 @@ impl Writer {
             .and_then(|r| r["body"].as_str())
             .filter(|b| b.len() <= 4096 && !b.contains('\0'));
         let mut db = self.0.lock().map_err(|_| Error::Unavailable)?;
-        let allowed = destination(&mut db, g, task)?.is_some_and(|(h, c)| h == host && c == cid);
+        let allowed = destination(&mut db, g, task)?.is_some_and(|(h, c)| h == host && c == cid)
+            && peer.is_none_or(|p| p.current(&mut db, &host, &cid).unwrap_or(false));
         let status = if allowed && text.is_some() {
             "ok"
         } else {
