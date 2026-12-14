@@ -180,6 +180,9 @@ impl Writer {
 }
 
 #[cfg(test)]
+mod tests;
+
+#[cfg(test)]
 pub(super) fn test_receipts(writer: &Writer, p: &Policy) {
     use cells_core::project::ProjectChange;
     let (a, o, name, revision) = (&p.runner, &p.owner, &p.project.name, p.project.revision);
@@ -234,4 +237,5 @@ pub(super) fn test_receipts(writer: &Writer, p: &Policy) {
         writer.reserve_disconnect(&key(7), a, o, name, revision),
         Err(Error::Conflict)
     );
+    tests::hold_recovery(writer);
 }
