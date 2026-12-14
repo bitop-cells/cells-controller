@@ -52,6 +52,7 @@ fn grant() -> StreamTarget {
     StreamTarget {
         key: "b".repeat(32),
         policy,
+        confirmed: true,
         current: true,
     }
 }
@@ -183,5 +184,117 @@ fn split_receipt_without_active_binding_never_dispatches() {
     let mut t = grant();
     t.policy.endpoints[2].host = "east".into();
     assert!(probe(&hub, &[t]).is_empty());
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn member_totals_recheck_ownership_epoch_and_expiry_without_disclosing_rules() {
+    for mode in [
+        "zero",
+        "many",
+        "replaced",
+        "reconnected",
+        "closed",
+        "expired",
+        "withdrawn",
+        "drift",
+    ] {
+        let hub = isolated_hub();
+        let rx = link(&hub);
+        let first = grant();
+        let mut updated = first.clone();
+        if mode == "replaced" {
+            updated.key = "c".repeat(32);
+        }
+        if mode == "drift" {
+            updated.policy.endpoints[0].generation += 1;
+        }
+        let tick = std::cell::Cell::new(0);
+        let observed = thread::scope(|scope| {
+            scope.spawn(move || {
+                let request = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+                assert_eq!(request.args, ["project-streams", &first.key]);
+                let values = if mode == "zero" {
+                    json!([0, 0, 0])
+                } else {
+                    json!([3, 2, 1])
+                };
+                request
+                    .reply
+                    .send(Ok(json!({"streams":[row(&first, values)]})))
+                    .unwrap();
+            });
+            observe(
+                &hub,
+                || {
+                    tick.set(tick.get() + 1);
+                    if tick.get() == 1 {
+                        return Ok((110, vec![grant()]));
+                    }
+                    if mode == "reconnected" {
+                        let _new_session = link(&hub);
+                    }
+                    match mode {
+                        "closed" => Ok((111, Vec::new())),
+                        "expired" => Ok((200, Vec::new())),
+                        _ => Ok((111, vec![updated.clone()])),
+                    }
+                },
+                |who| who == "tester" && !(mode == "withdrawn" && tick.get() == 2),
+            )
+            .unwrap()
+        });
+        assert_eq!(tick.get(), 2);
+        let reply = summaries("alice", &["empty".into(), "tester".into()], observed).unwrap();
+        let total = match mode {
+            "zero" => json!(0),
+            "many" => json!(6),
+            _ => Value::Null,
+        };
+        let projects = if matches!(mode, "closed" | "expired") {
+            json!([])
+        } else {
+            json!([{"name":"app","revision":2,"state":"confirmed","expires_at":200,"open":total}])
+        };
+        assert_eq!(
+            reply,
+            json!({"task_owner":"alice","observed_at":if mode=="expired"{200}else{111},
+            "agents":[{"name":"empty","projects":[]},{"name":"tester","projects":projects}]}),
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn receipts_survive_missing_approval_without_any_worker_contact() {
+    let hub = isolated_hub();
+    let rx = link(&hub);
+    for confirmed in [false, true] {
+        let mut t = grant();
+        t.confirmed = confirmed;
+        let read = || observe(&hub, || Ok((110, vec![t.clone()])), |_| !confirmed).unwrap();
+        let answer = summaries("alice", &["tester".into()], read()).unwrap();
+        let receipt = &answer["agents"][0]["projects"][0];
+        assert_eq!(receipt.get("open"), Some(&Value::Null));
+        assert_eq!(
+            receipt["state"],
+            if confirmed {
+                "confirmed"
+            } else {
+                "unconfirmed"
+            }
+        );
+        assert!(summaries("bob", &["tester".into()], read()).is_err());
+        assert!(summaries("alice", &["other".into()], read()).is_err());
+    }
+    let batch = (0..=pg::projects::LIMIT)
+        .map(|i| {
+            let mut t = grant();
+            t.key = format!("{i:032x}");
+            t.policy.runner = format!("runner-{i}");
+            t
+        })
+        .collect::<Vec<_>>();
+    assert!(probe(&hub, &batch).is_empty());
     assert!(rx.try_recv().is_err());
 }

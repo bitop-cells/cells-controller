@@ -1,7 +1,7 @@
 //! Lost opens, withdrawal and automatic release of the membership hold,
 //! against the isolated PostgreSQL ledger. A second `Writer` on its own
 //! session stands in for a restarted controller.
-use super::super::{Launch, Writer, claim, db_error, finish, tasks};
+use super::super::{Launch, Writer, claim, db_error, finish, sandboxes, tasks};
 use super::{Error, Held, StreamTarget, held};
 use cells_core::project::{
     Member, Project, ProjectChange,
@@ -94,10 +94,11 @@ fn listed(w: &Writer) -> Option<Held> {
     assert!(all.len() <= 1);
     all.pop()
 }
-fn target(key: String, p: &Policy, current: bool) -> StreamTarget {
+fn target(key: String, p: &Policy, confirmed: bool, current: bool) -> StreamTarget {
     StreamTarget {
         key,
         policy: p.clone(),
+        confirmed,
         current,
     }
 }
@@ -188,7 +189,7 @@ pub(super) fn hold_recovery(writer: &Writer) {
         confirmed: false,
     };
     assert_eq!(listed(&fresh), Some(lost));
-    assert_eq!(targets(&fresh), [target(key(1), &p, false)]);
+    assert_eq!(targets(&fresh), [target(key(1), &p, false, false)]);
     assert!(fresh.stream_targets(OTHER, OWNER).unwrap().1.is_empty());
     assert!(fresh.stream_targets(RUNNER, OTHER).unwrap().1.is_empty());
     assert_eq!(fresh.stream_targets(OWNER, OWNER), Err(Error::Denied));
@@ -293,7 +294,7 @@ pub(super) fn hold_recovery(writer: &Writer) {
     writer.reserve_connection(&key(8), &p).unwrap();
     writer.finish_connection(&key(8), None, true).unwrap();
     assert!(listed(writer).unwrap().confirmed);
-    assert_eq!(targets(writer), [target(key(8), &p, true)]);
+    assert_eq!(targets(writer), [target(key(8), &p, true, true)]);
     // Malformed or misbound rows fail the whole read closed.
     let set_issued = |at: u64| {
         writer.0.lock().unwrap().execute(
@@ -365,10 +366,10 @@ pub(super) fn hold_recovery(writer: &Writer) {
     let bump = "UPDATE projects SET revision=revision+$1::text::bigint WHERE actor='hc-runner'";
     tamper(writer, bump, "1");
     assert_eq!(listed(writer), None);
-    assert_eq!(targets(writer), [target(key(8), &p, false)]);
+    assert_eq!(targets(writer), [target(key(8), &p, true, false)]);
     tamper(writer, bump, "-1");
     assert!(listed(writer).unwrap().confirmed);
-    assert_eq!(targets(writer), [target(key(8), &p, true)]);
+    assert_eq!(targets(writer), [target(key(8), &p, true, true)]);
 
     // A moved assignment cannot supply counts for the original worker.
     tamper(
@@ -376,13 +377,13 @@ pub(super) fn hold_recovery(writer: &Writer) {
         "UPDATE assignments SET host='elsewhere' WHERE id=$1",
         &cell(1),
     );
-    assert_eq!(targets(writer), [target(key(8), &p, false)]);
+    assert_eq!(targets(writer), [target(key(8), &p, true, false)]);
     tamper(
         writer,
         "UPDATE assignments SET host='hc-host' WHERE id=$1",
         &cell(1),
     );
-    assert_eq!(targets(writer), [target(key(8), &p, true)]);
+    assert_eq!(targets(writer), [target(key(8), &p, true, true)]);
     writer
         .0
         .lock()
@@ -396,7 +397,7 @@ pub(super) fn hold_recovery(writer: &Writer) {
     assert!(writer.connection_host(RUNNER, OWNER, &project).is_err());
     // Still discoverable after a member release, so it can be withdrawn.
     assert!(listed(writer).unwrap().confirmed);
-    assert_eq!(targets(writer), [target(key(8), &p, false)]);
+    assert_eq!(targets(writer), [target(key(8), &p, true, false)]);
     assert_eq!(
         writer.reserve_disconnect(&key(9), RUNNER, OWNER, NAME, 1),
         Ok((key(8), HOST.into()))
@@ -642,7 +643,7 @@ pub(super) fn relay_recovery(writer: &Writer, split: &Policy) {
         (String::new(), Some(hosts.clone()))
     );
     assert_eq!(one(&fresh), Some(receipt(false)));
-    assert_eq!(targets(&fresh), [target(key(1), &p, false)]);
+    assert_eq!(targets(&fresh), [target(key(1), &p, false, false)]);
     assert_eq!(fresh.reserve_relay(&key(1), &p), Err(Error::Recorded));
     assert_eq!(fresh.reserve_relay(&key(2), &p), Err(Error::Conflict));
     assert_eq!(state(&fresh, &key(2)), None);
@@ -753,7 +754,7 @@ pub(super) fn relay_recovery(writer: &Writer, split: &Policy) {
     writer.finish_connection(&key(8), None, true).unwrap();
     assert_eq!(one(writer), Some(receipt(true)));
     let before = count(writer);
-    assert_eq!(targets(writer), [target(key(8), &p, true)]);
+    assert_eq!(targets(writer), [target(key(8), &p, true, true)]);
     assert_eq!(count(writer), before);
 
     // The fixture's same-host admin project sorts before the earlier split
@@ -774,7 +775,10 @@ pub(super) fn relay_recovery(writer: &Writer, split: &Policy) {
     writer.finish_connection(&key(15), None, false).unwrap();
     assert_eq!(
         targets(writer),
-        [target(key(15), &q, false), target(key(8), &p, true)]
+        [
+            target(key(15), &q, false, false),
+            target(key(8), &p, true, true)
+        ]
     );
     let (open, _) = writer
         .reserve_disconnect(&key(16), runner, owner, &admin.name, admin.revision)
@@ -801,7 +805,7 @@ pub(super) fn relay_recovery(writer: &Writer, split: &Policy) {
          WHERE request_id=$1",
         &key(8),
     );
-    assert_eq!(targets(writer), [target(key(8), &generation, false)]);
+    assert_eq!(targets(writer), [target(key(8), &generation, true, false)]);
     sql(writer, &good, &key(8));
     for bad in [
         format!("UPDATE project_connections SET hosts=ARRAY['{h1}','{h0}'] WHERE request_id=$1"),
@@ -854,7 +858,7 @@ pub(super) fn relay_recovery(writer: &Writer, split: &Policy) {
     }
     // A member released and another moved: the stored hosts still answer.
     sql(writer, release, &cell_b);
-    assert_eq!(targets(writer), [target(key(8), &p, false)]);
+    assert_eq!(targets(writer), [target(key(8), &p, true, false)]);
     sql(writer, moved, &cell_a);
     assert_eq!(writer.relay_policy_current(runner, owner, &p), Ok(false));
     assert!(writer.relay_hosts(runner, owner, &p.project).is_err());
@@ -931,4 +935,517 @@ pub(super) fn relay_recovery(writer: &Writer, split: &Policy) {
     assert_eq!(closed_by(writer, &key(12)), Some(key(14)));
     assert!(!is_held(writer));
     assert_eq!(listed(writer), None);
+}
+
+pub(super) fn workspace_streams(writer: &Writer) {
+    const WS_OWNER: &str = "ws-st-owner";
+    const WS_OTHER_OWNER: &str = "ws-st-other";
+    const RUNNER_A: &str = "ws-st-a";
+    const RUNNER_B: &str = "ws-st-b";
+    const RUNNER_UNLINKED: &str = "ws-st-unlinked";
+    const RUNNER_OTHER: &str = "ws-st-other-r";
+    const HOST_1: &str = "ws-st-h1";
+    const HOST_2: &str = "ws-st-h2";
+
+    let ws_key = |n: u64| format!("{:08x}{}", 0x7e10_0000 + n, "a".repeat(24));
+    let ws_launch_key = |n: u64| format!("{:08x}{}", 0x7e20_0000 + n, "b".repeat(24));
+    let ws_cell = |n: u64| format!("c-{}{:08x}", "7f".repeat(12), 0x7e30_0000 + n);
+
+    let counts = || -> [i64; 8] {
+        let mut db = writer.0.lock().unwrap();
+        let tables = [
+            "operations",
+            "activity",
+            "ownership",
+            "assignments",
+            "projects",
+            "project_members",
+            "project_changes",
+            "project_connections",
+        ];
+        tables.map(|t| {
+            db.query_one(&format!("SELECT count(*) FROM {t}"), &[])
+                .unwrap()
+                .get(0)
+        })
+    };
+
+    let launch_cell = |runner: &str, host: &str, n: u64| {
+        let (k, c) = (ws_launch_key(n), ws_cell(n));
+        let name = format!("sandbox-{}", &k[..12]);
+        let mut db = writer.0.lock().unwrap();
+        let rec = Launch {
+            network: "project",
+            name: &name,
+        };
+        claim(&mut db, &k, runner, 16, "run", None, None, Some(rec)).unwrap();
+        db.execute(
+            "INSERT INTO assignments(name,host,id) VALUES ($1,$2,$3)",
+            &[&name, &host, &c],
+        )
+        .unwrap();
+        finish(&mut db, &k, Some(host), Some(&c), "ok", false, None).unwrap();
+    };
+
+    let make_project =
+        |runner: &str, owner: &str, name: &str, k: u64, c1: u64, c2: u64| -> Project {
+            writer
+                .change_project(
+                    runner,
+                    owner,
+                    &ws_key(k),
+                    &ProjectChange {
+                        name: name.into(),
+                        revision: 0,
+                        members: vec![
+                            Member {
+                                name: "web".into(),
+                                cell_id: ws_cell(c1),
+                            },
+                            Member {
+                                name: "api".into(),
+                                cell_id: ws_cell(c2),
+                            },
+                        ],
+                        delete: false,
+                    },
+                )
+                .unwrap()
+                .into_iter()
+                .find(|p| p.name == name)
+                .unwrap()
+        };
+
+    let make_policy = |runner: &str,
+                       owner: &str,
+                       project: &Project,
+                       hosts: [&str; 2],
+                       issued_at: u64,
+                       expires_at: u64|
+     -> Policy {
+        Policy {
+            owner: owner.into(),
+            runner: runner.into(),
+            project: project.clone(),
+            issued_at,
+            expires_at,
+            endpoints: project
+                .members
+                .iter()
+                .map(|m| {
+                    let h = if m.name == "web" { hosts[0] } else { hosts[1] };
+                    Endpoint {
+                        cell_id: m.cell_id.clone(),
+                        host: h.into(),
+                        generation: 1,
+                        expires_at: expires_at + 600,
+                    }
+                })
+                .collect(),
+            rules: vec![Rule {
+                from: "web".into(),
+                to: "api".into(),
+                port: 8080,
+            }],
+        }
+    };
+
+    // 1. Empty workspace and input validation: zero writes.
+    let before = counts();
+    let (at, empty) = writer.workspace_stream_targets(WS_OWNER, &[]).unwrap();
+    assert!(at.abs_diff(writer.connection_time().unwrap()) <= 1);
+    assert!(empty.is_empty());
+    let (at, none) = writer
+        .workspace_stream_targets(WS_OWNER, &[RUNNER_B.into(), RUNNER_A.into()])
+        .unwrap();
+    assert!(at.abs_diff(writer.connection_time().unwrap()) <= 1);
+    assert!(none.is_empty());
+
+    assert_eq!(
+        writer.workspace_stream_targets("operator", &[]),
+        Err(Error::Denied)
+    );
+    assert_eq!(
+        writer.workspace_stream_targets("operator", &[RUNNER_A.into()]),
+        Err(Error::Denied)
+    );
+    assert_eq!(writer.workspace_stream_targets("", &[]), Err(Error::Denied));
+    assert_eq!(
+        writer.workspace_stream_targets("Bad Owner", &[]),
+        Err(Error::Denied)
+    );
+    assert_eq!(
+        writer.workspace_stream_targets(WS_OWNER, &[WS_OWNER.into()]),
+        Err(Error::Denied)
+    );
+    assert_eq!(
+        writer.workspace_stream_targets(WS_OWNER, &["operator".into()]),
+        Err(Error::Denied)
+    );
+    assert_eq!(
+        writer.workspace_stream_targets(WS_OWNER, &["Bad Runner".into()]),
+        Err(Error::Denied)
+    );
+    assert_eq!(
+        writer.workspace_stream_targets(WS_OWNER, &[RUNNER_A.into(), RUNNER_A.into()]),
+        Err(Error::Invalid)
+    );
+    let max_runners: Vec<String> = (0..sandboxes::WORKSPACE_AGENT_LIMIT)
+        .map(|i| format!("ws-st-lim-{i:02}"))
+        .collect();
+    let (_, max_empty) = writer
+        .workspace_stream_targets(WS_OWNER, &max_runners)
+        .unwrap();
+    assert!(max_empty.is_empty());
+    let mut too_many = max_runners;
+    too_many.push("ws-st-lim-extra".into());
+    assert_eq!(
+        writer.workspace_stream_targets(WS_OWNER, &too_many),
+        Err(Error::Invalid)
+    );
+    assert_eq!(counts(), before, "empty and rejected reads write nothing");
+
+    // 2. Populate projects and opens across multiple linked runners, an
+    // unlinked runner, and another owner (including on the same runner name).
+    for (runner, host, cells) in [
+        (RUNNER_A, HOST_1, &[1u64, 2, 3, 4, 5, 6, 13, 14][..]),
+        (RUNNER_B, HOST_1, &[7, 8, 9]),
+        (RUNNER_B, HOST_2, &[10]),
+        (RUNNER_UNLINKED, HOST_1, &[11, 12]),
+        (RUNNER_OTHER, HOST_1, &[15, 16]),
+    ] {
+        for &n in cells {
+            launch_cell(runner, host, n);
+        }
+    }
+    let p_zeta = make_project(RUNNER_A, WS_OWNER, "zeta", 1, 1, 2);
+    let p_alpha = make_project(RUNNER_A, WS_OWNER, "alpha", 2, 3, 4);
+    let p_pending = make_project(RUNNER_A, WS_OWNER, "pending", 3, 5, 6);
+    let p_beta = make_project(RUNNER_B, WS_OWNER, "beta", 4, 7, 8);
+    let p_relay = make_project(RUNNER_B, WS_OWNER, "relay", 5, 9, 10);
+    let p_hidden = make_project(RUNNER_UNLINKED, WS_OWNER, "hidden", 6, 11, 12);
+    let p_foreign = make_project(RUNNER_A, WS_OTHER_OWNER, "foreign", 7, 13, 14);
+    let p_other = make_project(RUNNER_OTHER, WS_OTHER_OWNER, "other", 8, 15, 16);
+
+    let now = writer.connection_time().unwrap();
+    let pol_zeta = make_policy(
+        RUNNER_A,
+        WS_OWNER,
+        &p_zeta,
+        [HOST_1, HOST_1],
+        now - 1,
+        now + 120,
+    );
+    let pol_alpha = make_policy(
+        RUNNER_A,
+        WS_OWNER,
+        &p_alpha,
+        [HOST_1, HOST_1],
+        now - 1,
+        now + 120,
+    );
+    let pol_pending = make_policy(
+        RUNNER_A,
+        WS_OWNER,
+        &p_pending,
+        [HOST_1, HOST_1],
+        now - 1,
+        now + 120,
+    );
+    let pol_beta = make_policy(
+        RUNNER_B,
+        WS_OWNER,
+        &p_beta,
+        [HOST_1, HOST_1],
+        now - 1,
+        now + 120,
+    );
+    let pol_relay = make_policy(
+        RUNNER_B,
+        WS_OWNER,
+        &p_relay,
+        [HOST_1, HOST_2],
+        now - 1,
+        now + 120,
+    );
+    let pol_hidden = make_policy(
+        RUNNER_UNLINKED,
+        WS_OWNER,
+        &p_hidden,
+        [HOST_1, HOST_1],
+        now - 1,
+        now + 120,
+    );
+    let pol_foreign = make_policy(
+        RUNNER_A,
+        WS_OTHER_OWNER,
+        &p_foreign,
+        [HOST_1, HOST_1],
+        now - 1,
+        now + 120,
+    );
+    let pol_other = make_policy(
+        RUNNER_OTHER,
+        WS_OTHER_OWNER,
+        &p_other,
+        [HOST_1, HOST_1],
+        now - 1,
+        now + 120,
+    );
+
+    // zeta: confirmed
+    writer.reserve_connection(&ws_key(20), &pol_zeta).unwrap();
+    writer.finish_connection(&ws_key(20), None, true).unwrap();
+    // alpha: unconfirmed
+    writer.reserve_connection(&ws_key(21), &pol_alpha).unwrap();
+    writer.finish_connection(&ws_key(21), None, false).unwrap();
+    // pending: dispatched (never finished)
+    writer
+        .reserve_connection(&ws_key(22), &pol_pending)
+        .unwrap();
+    // beta: confirmed same-host
+    writer.reserve_connection(&ws_key(23), &pol_beta).unwrap();
+    writer.finish_connection(&ws_key(23), None, true).unwrap();
+    // relay: confirmed split-host
+    writer.reserve_relay(&ws_key(24), &pol_relay).unwrap();
+    writer.finish_connection(&ws_key(24), None, true).unwrap();
+    // unlinked runner for WS_OWNER
+    writer.reserve_connection(&ws_key(25), &pol_hidden).unwrap();
+    writer.finish_connection(&ws_key(25), None, true).unwrap();
+    // another owner on RUNNER_A and RUNNER_OTHER
+    writer
+        .reserve_connection(&ws_key(26), &pol_foreign)
+        .unwrap();
+    writer.finish_connection(&ws_key(26), None, true).unwrap();
+    writer.reserve_connection(&ws_key(27), &pol_other).unwrap();
+    writer.finish_connection(&ws_key(27), None, true).unwrap();
+
+    // 3. Unsorted runners return one consistent snapshot in (runner, name)
+    // order, scoped strictly to owner and linked runners, with zero writes.
+    let linked = [RUNNER_B.to_owned(), RUNNER_A.to_owned()];
+    let before = counts();
+    let (at, list) = writer.workspace_stream_targets(WS_OWNER, &linked).unwrap();
+    assert!(at.abs_diff(writer.connection_time().unwrap()) <= 1);
+    assert_eq!(
+        list,
+        [
+            target(ws_key(21), &pol_alpha, false, false),
+            target(ws_key(22), &pol_pending, false, false),
+            target(ws_key(20), &pol_zeta, true, true),
+            target(ws_key(23), &pol_beta, true, true),
+            target(ws_key(24), &pol_relay, true, true),
+        ]
+    );
+    // Empty runner list stays empty even when this owner has active grants.
+    let (_, empty_after) = writer.workspace_stream_targets(WS_OWNER, &[]).unwrap();
+    assert!(empty_after.is_empty());
+    // Another owner sees only its own grants, including on shared runner name.
+    let (_, other_list) = writer
+        .workspace_stream_targets(WS_OTHER_OWNER, &[RUNNER_OTHER.into(), RUNNER_A.into()])
+        .unwrap();
+    assert_eq!(
+        other_list,
+        [
+            target(ws_key(26), &pol_foreign, true, true),
+            target(ws_key(27), &pol_other, true, true),
+        ]
+    );
+    // Wrong runner / unlinked runner isolation.
+    let (_, unlinked_only) = writer
+        .workspace_stream_targets(WS_OWNER, &[RUNNER_UNLINKED.into()])
+        .unwrap();
+    assert_eq!(unlinked_only, [target(ws_key(25), &pol_hidden, true, true)]);
+    assert_eq!(counts(), before, "workspace_stream_targets writes nothing");
+
+    // 4. Confirmed vs current under drift and lifecycle changes.
+    // Revision drift on zeta -> confirmed=true, current=false; siblings stay current.
+    tamper(
+        writer,
+        "UPDATE projects SET revision=revision+1 WHERE actor=$1 AND owner='ws-st-owner' AND name='zeta'",
+        RUNNER_A,
+    );
+    let (_, drifted) = writer.workspace_stream_targets(WS_OWNER, &linked).unwrap();
+    assert_eq!(
+        drifted,
+        [
+            target(ws_key(21), &pol_alpha, false, false),
+            target(ws_key(22), &pol_pending, false, false),
+            target(ws_key(20), &pol_zeta, true, false),
+            target(ws_key(23), &pol_beta, true, true),
+            target(ws_key(24), &pol_relay, true, true),
+        ]
+    );
+    tamper(
+        writer,
+        "UPDATE projects SET revision=revision-1 WHERE actor=$1 AND owner='ws-st-owner' AND name='zeta'",
+        RUNNER_A,
+    );
+
+    // Retired project stays visible with confirmed=true, current=false.
+    tamper(
+        writer,
+        "UPDATE projects SET retired_at=clock_timestamp() WHERE actor=$1 AND owner='ws-st-owner' AND name='zeta'",
+        RUNNER_A,
+    );
+    let (_, retired) = writer.workspace_stream_targets(WS_OWNER, &linked).unwrap();
+    assert_eq!(retired[2], target(ws_key(20), &pol_zeta, true, false));
+    assert!(retired[3].current && retired[4].current);
+    tamper(
+        writer,
+        "UPDATE projects SET retired_at=NULL WHERE actor=$1 AND owner='ws-st-owner' AND name='zeta'",
+        RUNNER_A,
+    );
+
+    // Lifecycle stop on a member of beta invalidates beta while keeping zeta & relay current.
+    {
+        let mut db = writer.0.lock().unwrap();
+        let stop_key = ws_key(30);
+        let c7 = ws_cell(7);
+        claim(
+            &mut db,
+            &stop_key,
+            RUNNER_B,
+            16,
+            "stop",
+            Some(HOST_1),
+            Some(&c7),
+            None,
+        )
+        .unwrap();
+        finish(
+            &mut db,
+            &stop_key,
+            Some(HOST_1),
+            Some(&c7),
+            "ok",
+            false,
+            None,
+        )
+        .unwrap();
+    }
+    let (_, after_stop) = writer.workspace_stream_targets(WS_OWNER, &linked).unwrap();
+    assert_eq!(
+        after_stop,
+        [
+            target(ws_key(21), &pol_alpha, false, false),
+            target(ws_key(22), &pol_pending, false, false),
+            target(ws_key(20), &pol_zeta, true, true),
+            target(ws_key(23), &pol_beta, true, false),
+            target(ws_key(24), &pol_relay, true, true),
+        ]
+    );
+
+    // Moved assignment on a split endpoint invalidates relay, then restores cleanly.
+    tamper(
+        writer,
+        "UPDATE assignments SET host='ws-st-moved' WHERE id=$1",
+        &ws_cell(10),
+    );
+    let (_, moved) = writer.workspace_stream_targets(WS_OWNER, &linked).unwrap();
+    assert_eq!(moved[4], target(ws_key(24), &pol_relay, true, false));
+    assert!(moved[2].current);
+    tamper(
+        writer,
+        "UPDATE assignments SET host='ws-st-h2' WHERE id=$1",
+        &ws_cell(10),
+    );
+    let (_, restored) = writer.workspace_stream_targets(WS_OWNER, &linked).unwrap();
+    assert_eq!(restored[4], target(ws_key(24), &pol_relay, true, true));
+
+    // 5. Withdrawn and expired grants disappear; unconfirmed withdrawal keeps the open.
+    let (open_alpha, _) = writer
+        .reserve_disconnect(&ws_key(31), RUNNER_A, WS_OWNER, "alpha", p_alpha.revision)
+        .unwrap();
+    assert_eq!(open_alpha, ws_key(21));
+    writer
+        .finish_connection(&ws_key(31), Some(&open_alpha), false)
+        .unwrap();
+    let (_, still_open) = writer.workspace_stream_targets(WS_OWNER, &linked).unwrap();
+    assert_eq!(still_open[0], target(ws_key(21), &pol_alpha, false, false));
+
+    let (open_alpha, _) = writer
+        .reserve_disconnect(&ws_key(32), RUNNER_A, WS_OWNER, "alpha", p_alpha.revision)
+        .unwrap();
+    writer
+        .finish_connection(&ws_key(32), Some(&open_alpha), true)
+        .unwrap();
+    let (open_relay, relay_hosts) = writer
+        .reserve_withdrawal(&ws_key(33), RUNNER_B, WS_OWNER, "relay", p_relay.revision)
+        .unwrap();
+    assert_eq!(open_relay, ws_key(24));
+    writer
+        .finish_withdrawal(&ws_key(33), &open_relay, &relay_hosts)
+        .unwrap();
+
+    // Expire pending within the 5-second hold margin: still held, but excluded from streams.
+    let expired_at = writer.connection_time().unwrap() - 2;
+    writer
+        .0
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE project_connections
+             SET expires_at=to_timestamp($2::bigint),
+                 policy=jsonb_set(policy,'{expires_at}',to_jsonb($2::bigint))
+             WHERE request_id=$1",
+            &[&ws_key(22), &(expired_at as i64)],
+        )
+        .unwrap();
+    {
+        let mut db = writer.0.lock().unwrap();
+        let mut tx = db.transaction().unwrap();
+        assert!(held(&mut tx, RUNNER_A, WS_OWNER, "pending").unwrap());
+    }
+    let before = counts();
+    let (_, remaining) = writer.workspace_stream_targets(WS_OWNER, &linked).unwrap();
+    assert_eq!(
+        remaining,
+        [
+            target(ws_key(20), &pol_zeta, true, true),
+            target(ws_key(23), &pol_beta, true, false),
+        ]
+    );
+    assert_eq!(counts(), before);
+
+    // 6. Corrupt row on one linked runner fails closed without affecting other owners/runners.
+    tamper(
+        writer,
+        "UPDATE operations SET actor='ws-st-b' WHERE request_id=$1",
+        &ws_key(20),
+    );
+    let before = counts();
+    assert_eq!(
+        writer.workspace_stream_targets(WS_OWNER, &linked),
+        Err(Error::Unavailable)
+    );
+    assert_eq!(
+        writer
+            .workspace_stream_targets(WS_OWNER, &[RUNNER_B.into()])
+            .unwrap()
+            .1,
+        [target(ws_key(23), &pol_beta, true, false)]
+    );
+    assert_eq!(
+        writer
+            .workspace_stream_targets(WS_OTHER_OWNER, &[RUNNER_A.into()])
+            .unwrap()
+            .1,
+        [target(ws_key(26), &pol_foreign, true, true)]
+    );
+    assert_eq!(counts(), before);
+    tamper(
+        writer,
+        "UPDATE operations SET actor='ws-st-a' WHERE request_id=$1",
+        &ws_key(20),
+    );
+    assert_eq!(
+        writer
+            .workspace_stream_targets(WS_OWNER, &linked)
+            .unwrap()
+            .1,
+        [
+            target(ws_key(20), &pol_zeta, true, true),
+            target(ws_key(23), &pol_beta, true, false),
+        ]
+    );
 }

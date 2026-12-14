@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 pub(super) const PATH: &str = "/v1/compute/streams";
+pub(super) const WORKSPACE_PATH: &str = "/v1/workspace/streams";
 const WAIT: Duration = Duration::from_millis(1500);
 
 #[derive(Deserialize)]
@@ -33,7 +34,8 @@ fn hosts(p: &Policy) -> BTreeSet<&str> {
 }
 
 fn observable(target: &StreamTarget) -> bool {
-    target.current
+    target.confirmed
+        && target.current
         && (hosts(&target.policy).len() == 1 || gateway::installed(&target.key, &target.policy))
 }
 
@@ -89,6 +91,12 @@ fn probe<'a>(hub: &Hub, targets: &'a [StreamTarget]) -> BTreeMap<&'a str, Sample
     // retry, or database/session lock across the wait for any worker.
     if let Ok(mut sessions) = hub.sessions.lock() {
         for (host, wanted) in requests {
+            // Each worker accepts at most eight grant keys. A member can
+            // own several runners. Never truncate their batch or queue a
+            // second request behind the first one on the control link.
+            if wanted.len() > pg::projects::LIMIT {
+                continue;
+            }
             let Some(session) = sessions.get_mut(host) else {
                 continue;
             };
@@ -152,28 +160,108 @@ fn project(p: &Policy, counts: Option<&[usize]>) -> Value {
     json!({"name":p.project.name,"revision":p.project.revision,"expires_at":p.expires_at,"rules":rules})
 }
 
-fn read(hub: &Hub, actor: &str, owner: &str, approved: bool) -> Result<Value, Error> {
-    let writer = hub.writer.as_ref().ok_or(Error::Unavailable)?;
-    let (at, initial) = writer.stream_targets(actor, owner)?;
-    if !approved || !initial.iter().any(observable) {
-        let projects: Vec<_> = initial.iter().map(|t| project(&t.policy, None)).collect();
-        return Ok(json!({"observed_at":at, "projects":projects}));
+struct Observed {
+    at: u64,
+    targets: Vec<StreamTarget>,
+    readings: BTreeMap<String, Vec<usize>>,
+}
+
+// Both API projections use the same worker observations. Approval gates
+// sampling, not receipt discovery. Keep the requests scoped to a single
+// authenticated owner and never cache a reading across requests.
+fn observe(
+    hub: &Hub,
+    snapshot: impl Fn() -> Result<(u64, Vec<StreamTarget>), Error>,
+    approved: impl Fn(&str) -> bool,
+) -> Result<Observed, Error> {
+    let (at, mut initial) = snapshot()?;
+    for target in &mut initial {
+        target.current &= approved(&target.policy.runner);
+    }
+    let mut readings = BTreeMap::new();
+    if !initial.iter().any(observable) {
+        return Ok(Observed {
+            at,
+            targets: initial,
+            readings,
+        });
     }
     let start = Instant::now();
     let samples = probe(hub, &initial);
-    let (at, latest) = writer.stream_targets(actor, owner)?;
-    let sessions = hub.sessions.lock().ok();
-    let projects: Vec<_> = latest
+    let (at, targets) = snapshot()?;
+    if let Ok(sessions) = hub.sessions.lock() {
+        for target in &targets {
+            if start.elapsed() < Duration::from_secs(3)
+                && approved(&target.policy.runner)
+                && let Some(values) = counts(target, &initial, &sessions, &samples)
+            {
+                readings.insert(target.key.clone(), values.to_vec());
+            }
+        }
+    }
+    Ok(Observed {
+        at,
+        targets,
+        readings,
+    })
+}
+
+fn read(hub: &Hub, actor: &str, owner: &str, approved: bool) -> Result<Value, Error> {
+    let writer = hub.writer.as_ref().ok_or(Error::Unavailable)?;
+    let view = observe(hub, || writer.stream_targets(actor, owner), |_| approved)?;
+    let projects: Vec<_> = view
+        .targets
         .iter()
-        .map(|target| {
-            let reading = sessions
-                .as_ref()
-                .filter(|_| start.elapsed() < Duration::from_secs(3))
-                .and_then(|s| counts(target, &initial, s, &samples));
-            project(&target.policy, reading)
-        })
+        .map(|t| project(&t.policy, view.readings.get(&t.key).map(Vec::as_slice)))
         .collect();
-    Ok(json!({"observed_at":at, "projects":projects}))
+    Ok(json!({"observed_at":view.at, "projects":projects}))
+}
+
+// A member receives only the receipt and a total. Do not forward endpoints,
+// rules, request keys, worker names or per-connection data to the portal.
+fn summaries(owner: &str, runners: &[String], view: Observed) -> Result<Value, Error> {
+    let mut groups: BTreeMap<_, Vec<Value>> =
+        runners.iter().map(|name| (name, Vec::new())).collect();
+    for target in view.targets {
+        let p = target.policy;
+        if p.owner != owner || p.expires_at <= view.at {
+            return Err(Error::Unavailable);
+        }
+        let group = groups.get_mut(&p.runner).ok_or(Error::Unavailable)?;
+        let open = view
+            .readings
+            .get(&target.key)
+            .map(|counts| counts.iter().sum::<usize>());
+        group.push(json!({"name":p.project.name,"revision":p.project.revision,
+            "state":if target.confirmed {"confirmed"} else {"unconfirmed"},
+            "expires_at":p.expires_at,"open":open}));
+    }
+    let agents: Vec<_> = groups
+        .into_iter()
+        .map(|(name, projects)| json!({"name":name,"projects":projects}))
+        .collect();
+    Ok(json!({"task_owner":owner,"observed_at":view.at,"agents":agents}))
+}
+
+pub(super) fn workspace(
+    hub: &Hub,
+    writer: &pg::Writer,
+    owner: &str,
+    agents: &[pg::WorkspaceAgent],
+    roster: &Roster,
+) -> Result<Value, Error> {
+    // workspace_agents derives this sorted list solely from the roster.
+    let runners: Vec<_> = agents.iter().map(|agent| agent.name.clone()).collect();
+    let view = observe(
+        hub,
+        || writer.workspace_stream_targets(owner, &runners),
+        |name| {
+            roster
+                .get(name)
+                .is_some_and(|a| a.project_owner(name) == Some(owner) && a.project_runner())
+        },
+    )?;
+    summaries(owner, &runners, view)
 }
 
 pub(super) fn serve(

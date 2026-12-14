@@ -737,6 +737,12 @@ fn workspace(
     let Some(writer) = &hub.writer else {
         return failed();
     };
+    if route.1 == streams::WORKSPACE_PATH {
+        return match streams::workspace(hub, writer, actor, &agents, roster) {
+            Ok(value) => reply(200, value),
+            Err(_) => failed(),
+        };
+    }
     let result = if route.1 == observations::PATH {
         observations::read(hub, writer, actor, &agents)
     } else {
@@ -860,7 +866,10 @@ where
                 &obj,
             );
         }
-        if matches!(head.uri.path(), "/v1/workspace" | observations::PATH) {
+        if matches!(
+            head.uri.path(),
+            "/v1/workspace" | observations::PATH | streams::WORKSPACE_PATH
+        ) {
             return workspace(
                 &hub,
                 &actor,
@@ -1459,7 +1468,7 @@ pub(crate) mod tests {
             }
         };
 
-        for path in ["/v1/workspace", observations::PATH] {
+        for path in ["/v1/workspace", observations::PATH, streams::WORKSPACE_PATH] {
             // Every non-member role is refused.
             for actor in [
                 "runner",

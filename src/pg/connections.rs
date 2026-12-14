@@ -28,12 +28,15 @@ pub struct Held {
     pub confirmed: bool,
 }
 
-/// A held open and its original policy. `current` confirms only the ledger
-/// snapshot. Live stream state still requires a worker observation.
+/// A held open and its original policy. `confirmed` means the worker
+/// acknowledged the open. `current` confirms only that a confirmed open still
+/// matches the ledger snapshot. Live stream state still requires a worker
+/// observation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamTarget {
     pub key: String,
     pub policy: Policy,
+    pub confirmed: bool,
     pub current: bool,
 }
 
@@ -113,6 +116,19 @@ fn verify(tx: &mut Transaction<'_>, host: &str, p: &Policy) -> Result<bool> {
         project_network::verify(tx, &p.runner, &p.owner, host, p)
     }
     .map_err(|_| Error::Unavailable)
+}
+
+fn stream_target(tx: &mut Transaction<'_>, open: Open<'_>) -> Result<StreamTarget> {
+    if !id(open.key) {
+        return Err(Error::Unavailable);
+    }
+    let current = open.confirmed && verify(tx, open.host, &open.policy)?;
+    Ok(StreamTarget {
+        key: open.key.to_owned(),
+        policy: open.policy,
+        confirmed: open.confirmed,
+        current,
+    })
 }
 
 impl Writer {
@@ -276,7 +292,8 @@ impl Writer {
     /// after a stop or release. One read-only snapshot; any malformed row
     /// fails the whole read.
     pub fn connections(&self, actor: &str, owner: &str) -> Result<(u64, Vec<Held>)> {
-        self.read_connections(actor, owner, false, |_, open| {
+        projects::namespace(actor, owner)?;
+        self.read_connections(&[actor], owner, false, |_, open| {
             Ok(Held {
                 name: open.policy.project.name,
                 revision: open.policy.project.revision,
@@ -291,27 +308,50 @@ impl Writer {
     /// and drifted grants visible with `current = false`, even if the project
     /// has changed revision or retired. Verify in the same read-only snapshot.
     pub fn stream_targets(&self, actor: &str, owner: &str) -> Result<(u64, Vec<StreamTarget>)> {
-        self.read_connections(actor, owner, true, |tx, open| {
-            if !id(open.key) {
-                return Err(Error::Unavailable);
+        projects::namespace(actor, owner)?;
+        self.read_connections(&[actor], owner, true, stream_target)
+    }
+
+    /// List unclosed, unexpired grants for an authenticated workspace owner
+    /// across its specified linked runners in `(runner, name)` order. Uses one
+    /// primary, read-only snapshot and one whole-second `observed_at`, keeping
+    /// unconfirmed and drifted grants visible with `current = false`.
+    pub fn workspace_stream_targets(
+        &self,
+        owner: &str,
+        runners: &[String],
+    ) -> Result<(u64, Vec<StreamTarget>)> {
+        if !cells_core::compute::label(owner) || owner == "operator" {
+            return Err(Error::Denied);
+        }
+        if runners.len() > sandboxes::WORKSPACE_AGENT_LIMIT {
+            return Err(Error::Invalid);
+        }
+        let mut ordered = BTreeSet::new();
+        for runner in runners {
+            projects::namespace(runner, owner)?;
+            if !ordered.insert(runner.as_str()) {
+                return Err(Error::Invalid);
             }
-            let current = open.confirmed && verify(tx, open.host, &open.policy)?;
-            Ok(StreamTarget {
-                key: open.key.to_owned(),
-                policy: open.policy,
-                current,
-            })
-        })
+        }
+        let actors: Vec<&str> = ordered.into_iter().collect();
+        self.read_connections(&actors, owner, true, stream_target)
     }
 
     fn read_connections<T>(
         &self,
-        actor: &str,
+        actors: &[&str],
         owner: &str,
         include_stale: bool,
         map: impl Fn(&mut Transaction<'_>, Open<'_>) -> Result<T>,
     ) -> Result<(u64, Vec<T>)> {
-        projects::namespace(actor, owner)?;
+        if actors.len() > sandboxes::WORKSPACE_AGENT_LIMIT {
+            return Err(Error::Unavailable);
+        }
+        let allowed: BTreeSet<&str> = actors.iter().copied().collect();
+        if allowed.len() != actors.len() {
+            return Err(Error::Unavailable);
+        }
         let read = |tx: &mut Transaction<'_>| -> Result<(u64, Vec<T>)> {
             let now: i64 = tx
                 .query_one(
@@ -319,10 +359,19 @@ impl Writer {
                     &[],
                 )?
                 .try_get(0)?;
-            let limit = i64::try_from(projects::LIMIT + 1).map_err(|_| Error::Unavailable)?;
+            let observed_at = u64::try_from(now).map_err(|_| Error::Unavailable)?;
+            if actors.is_empty() {
+                return Ok((observed_at, Vec::new()));
+            }
+            let max_rows = actors
+                .len()
+                .checked_mul(projects::LIMIT)
+                .ok_or(Error::Unavailable)?;
+            let limit = i64::try_from(max_rows.checked_add(1).ok_or(Error::Unavailable)?)
+                .map_err(|_| Error::Unavailable)?;
             // Whole-second expiries: expires_at > floor(now) iff > now.
             let rows = tx.query(
-                "SELECT c.name,c.revision,c.host,c.policy::text,
+                "SELECT c.actor,c.name,c.revision,c.host,c.policy::text,
                  floor(extract(epoch FROM c.expires_at))::bigint,
                  extract(epoch FROM c.expires_at)=floor(extract(epoch FROM c.expires_at)),
                  o.verb,o.actor,o.state,c.hosts,c.request_id
@@ -330,55 +379,65 @@ impl Writer {
                  JOIN projects p ON p.actor=c.actor AND p.owner=c.owner AND p.name=c.name
                   AND ($5 OR (p.retired_at IS NULL AND p.revision=c.revision))
                  JOIN operations o ON o.request_id=c.request_id
-                 WHERE c.actor=$1 AND c.owner=$2 AND c.closed_by IS NULL
+                 WHERE c.actor=ANY($1::text[]) AND c.owner=$2 AND c.closed_by IS NULL
                   AND c.expires_at > to_timestamp($3::bigint)
-                 ORDER BY c.name COLLATE \"C\" LIMIT $4",
-                &[&actor, &owner, &now, &limit, &include_stale],
+                 ORDER BY c.actor COLLATE \"C\", c.name COLLATE \"C\" LIMIT $4",
+                &[&actors, &owner, &now, &limit, &include_stale],
             )?;
-            if rows.len() > projects::LIMIT {
+            if rows.len() > max_rows {
                 return Err(Error::Unavailable);
             }
-            let now = u64::try_from(now).map_err(|_| Error::Unavailable)?;
             let mut out = Vec::with_capacity(rows.len());
-            let mut previous = None;
+            let mut previous: Option<(&str, &str)> = None;
+            let mut actor_rows = 0usize;
             for row in &rows {
-                let name: &str = row.try_get(0)?;
+                let actor: &str = row.try_get(0)?;
+                let name: &str = row.try_get(1)?;
                 let revision =
-                    u64::try_from(row.try_get::<_, i64>(1)?).map_err(|_| Error::Unavailable)?;
-                let host: &str = row.try_get(2)?;
+                    u64::try_from(row.try_get::<_, i64>(2)?).map_err(|_| Error::Unavailable)?;
+                let host: &str = row.try_get(3)?;
                 let p: Policy =
-                    serde_json::from_str(row.try_get(3)?).map_err(|_| Error::Unavailable)?;
+                    serde_json::from_str(row.try_get(4)?).map_err(|_| Error::Unavailable)?;
                 let expires_at =
-                    u64::try_from(row.try_get::<_, i64>(4)?).map_err(|_| Error::Unavailable)?;
-                let whole: bool = row.try_get(5)?;
+                    u64::try_from(row.try_get::<_, i64>(5)?).map_err(|_| Error::Unavailable)?;
+                let whole: bool = row.try_get(6)?;
                 let (verb, by, state): (&str, &str, &str) =
-                    (row.try_get(6)?, row.try_get(7)?, row.try_get(8)?);
+                    (row.try_get(7)?, row.try_get(8)?, row.try_get(9)?);
                 let confirmed = match state {
                     "ok" => true,
                     "dispatched" | "unconfirmed" => false,
                     _ => return Err(Error::Unavailable),
                 };
-                let hosts: Option<Vec<String>> = row.try_get(9)?;
-                if !whole
-                    || p.issued_at > now
-                    || expires_at <= now
+                let hosts: Option<Vec<String>> = row.try_get(10)?;
+                if !allowed.contains(actor)
+                    || !whole
+                    || p.issued_at > observed_at
+                    || expires_at <= observed_at
                     || bound(actor, owner, name, revision, host, hosts, expires_at, &p).is_none()
                     || verb != "project-open"
                     || by != actor
-                    || previous.is_some_and(|last| last >= name)
+                    || previous.is_some_and(|last| last >= (actor, name))
                 {
                     return Err(Error::Unavailable);
                 }
-                previous = Some(name);
+                actor_rows = if previous.is_some_and(|(last_actor, _)| last_actor == actor) {
+                    actor_rows + 1
+                } else {
+                    1
+                };
+                if actor_rows > projects::LIMIT {
+                    return Err(Error::Unavailable);
+                }
+                previous = Some((actor, name));
                 let open = Open {
-                    key: row.try_get(10)?,
+                    key: row.try_get(11)?,
                     host,
                     policy: p,
                     confirmed,
                 };
                 out.push(map(tx, open)?);
             }
-            Ok((now, out))
+            Ok((observed_at, out))
         };
         self.1
             .snapshot(|tx| read(tx).map_err(|_| super::tasks::Error::Unavailable))
@@ -652,4 +711,5 @@ pub(super) fn test_receipts(writer: &Writer, p: &Policy) {
         Err(Error::Conflict)
     );
     tests::hold_recovery(writer);
+    tests::workspace_streams(writer);
 }

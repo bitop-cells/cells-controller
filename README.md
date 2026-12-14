@@ -115,6 +115,18 @@ the worker link busy after the member response has returned. Missing,
 stale or near-expiry samples leave the assignment visible without status.
 Upgrade the controller before the portal and reverse that order for rollback.
 
+`GET /v1/workspace/streams` uses the same member credential and fixed
+request shape. It lists unclosed, unexpired project receipts by linked
+runner with a single established TCP stream total per project. A confirmed
+receipt records the original acknowledgement. Only a current worker
+reading can supply a count. Zero means idle at observation time. A missing
+or inconsistent reading gives `open: null`, including after approval
+withdrawal or a worker reconnect. A shared worker receives at most one
+batch of up to eight keys. More keys leave that worker's counts unknown.
+Stream sampling uses the existing advisory slot and never sends commands
+to guests. It does not change assignments, permissions, quota or grants.
+Only the runner's existing API returns directed rules and per-rule counts.
+
 ## Compute groups
 
 Deploy the additive ledger schema and controller before enabling the new
