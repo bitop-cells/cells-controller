@@ -504,6 +504,42 @@ fn services(hub: &Hub, role: &Role, roster: &Roster, method: &str, has_key: bool
     }
 }
 
+impl Account {
+    /// A service runner outside any task plan. The quota bound repeats the
+    /// roster check so a future role change cannot widen this read.
+    fn dedicated_runner(&self) -> bool {
+        self.role == Role::Runner
+            && self.kind == "service"
+            && self.grant.is_none()
+            && (1..=8).contains(&self.quota)
+    }
+}
+
+// The caller's own recorded sandboxes from one read-only ledger snapshot.
+// Never a worker command, host, address or other actor's assignment.
+fn sandboxes(
+    hub: &Hub,
+    actor: &str,
+    account: &Account,
+    method: &str,
+    key: bool,
+    body: &Value,
+) -> Answer {
+    if method != "GET" || !account.dedicated_runner() {
+        return denied();
+    }
+    if key || *body != json!({}) {
+        return bad();
+    }
+    let Some(writer) = &hub.writer else {
+        return failed();
+    };
+    match writer.sandboxes(actor) {
+        Ok(listing) => reply(200, listing),
+        Err(_) => failed(),
+    }
+}
+
 async fn handle(
     hub: Arc<Hub>,
     actor: String,
@@ -590,6 +626,16 @@ async fn handle(
                 &roster,
                 head.method.as_str(),
                 key.is_some(),
+            );
+        }
+        if head.uri.path() == "/v1/sandboxes" {
+            return sandboxes(
+                &hub,
+                &actor,
+                &account,
+                head.method.as_str(),
+                key.is_some(),
+                &obj,
             );
         }
         route(
@@ -771,6 +817,57 @@ mod tests {
             assert_eq!(status(role.clone(), "GET", true), 400);
             assert_eq!(status(role, "GET", false), 503);
         }
+    }
+
+    #[test]
+    fn sandboxes_are_only_for_a_dedicated_service_runner() {
+        let hub = isolated_hub();
+        let grant: Arc<pg::tasks::Grant> = Arc::new(
+            serde_json::from_value(
+                json!({"owner":"nick","agent":"codex","expires_at":4102444800_i64,
+                "plan":{"project":"demo","runner":"runner","revision":"a".repeat(40),
+                "sha256":"b".repeat(64),"steps":["test.sh"],"artifacts":[],
+                "plan_sha256":"c".repeat(64)}}),
+            )
+            .unwrap(),
+        );
+        let account = |role, kind: &str, quota, grant: Option<Arc<pg::tasks::Grant>>| Account {
+            role,
+            kind: kind.into(),
+            quota,
+            grant,
+        };
+        let status = |a: &Account, method, key, body: Value| {
+            sandboxes(&hub, "runner", a, method, key, &body)
+                .status()
+                .as_u16()
+        };
+        let runner = account(Role::Runner, "service", 1, None);
+        assert!(runner.valid_for_roster() && runner.dedicated_runner());
+        for other in [
+            account(Role::Runner, "user", 1, None),
+            account(Role::Runner, "service", 2, Some(grant)),
+            account(Role::Runner, "service", 0, None),
+            account(Role::Runner, "service", 9, None),
+            account(Role::Viewer, "service", 0, None),
+            account(Role::Member, "user", 0, None),
+            account(Role::Submitter, "service", 0, None),
+            account(Role::Manager, "user", 8, None),
+            account(Role::Operator, "user", 0, None),
+        ] {
+            assert!(!other.dedicated_runner());
+            assert_eq!(status(&other, "GET", false, json!({})), 403);
+        }
+        for method in ["POST", "DELETE", "PUT", "HEAD"] {
+            assert_eq!(status(&runner, method, false, json!({})), 403);
+        }
+        assert_eq!(status(&runner, "GET", true, json!({})), 400);
+        assert_eq!(status(&runner, "GET", false, json!({"actor":"other"})), 400);
+        assert_eq!(status(&runner, "GET", false, json!(null)), 400);
+        // Authorized, but the ledger is unreadable: fail closed, never empty.
+        assert_eq!(status(&runner, "GET", false, json!({})), 503);
+        let eight = account(Role::Runner, "service", 8, None);
+        assert_eq!(status(&eight, "GET", false, json!({})), 503);
     }
 
     #[test]

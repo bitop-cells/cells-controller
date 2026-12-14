@@ -42,6 +42,19 @@ and [executor setup](https://github.com/bitop-cells/cells-mcp#controller-managed
 The roster and grant file are read at startup. Coordinate any rollout
 with existing claims, credentials, and the current single writer.
 
+## Sandbox inventory
+
+`GET /v1/sandboxes` lets a dedicated service runner (service kind, quota 1
+to 8, no task grant) recover its own recorded sandboxes. Every other role,
+method, idempotency key, query or body is refused. One read-only snapshot
+returns `{"cells":[{"id","name","request_id"}]}` ordered by ID. Each entry
+is the actor's unreleased ownership of a current assignment from its own
+successful launch. Its name must be `sandbox-` and the first 12 hex digits
+of the original key. Hosts, addresses and other actors are never returned.
+A released, reassigned or renamed Cell is omitted. More than 8 rows or a
+malformed row fails with 503 rather than a partial list. The controller
+calls no worker. Query each Cell's status separately.
+
 ## Offline tooling
 
 Use Python cryptography 50.

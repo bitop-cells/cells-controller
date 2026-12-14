@@ -1,5 +1,6 @@
 //! PostgreSQL storage for the single-writer service. Connections use
 //! verified server names and the dedicated CNPG CA. No URI in argv or logs.
+mod sandboxes;
 pub mod tasks;
 mod upload;
 pub const TRANSFER_CHUNK: usize = 49152;
@@ -573,6 +574,12 @@ mod tests {
         )
         .unwrap();
         let socket = dir.to_owned();
+        let listing = postgres::Config::new()
+            .host_path(dir)
+            .user("cells")
+            .dbname("postgres")
+            .connect(postgres::NoTls)
+            .unwrap();
         let writer = Writer(
             std::sync::Mutex::new(db),
             tasks::Readers::new(move || {
@@ -685,5 +692,6 @@ mod tests {
         assert!(lookup(actor, &put).is_none());
         tasks::test_task_history(&writer);
         tasks::test_task_service(&writer);
+        sandboxes::test_sandboxes(&writer, Ledger(listing));
     }
 }

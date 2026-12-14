@@ -696,7 +696,10 @@ impl Readers {
         }
     }
     /// One read-only repeatable-read snapshot of the primary.
-    fn snapshot<T>(&self, f: impl FnOnce(&mut Transaction<'_>) -> Result<T>) -> Result<T> {
+    pub(in crate::pg) fn snapshot<T>(
+        &self,
+        f: impl FnOnce(&mut Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
         let mut slot = self
             .slots
             .iter()
