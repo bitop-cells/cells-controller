@@ -113,6 +113,7 @@ pub enum Error {
     Unknown,
     Conflict,
     Full,
+    ServiceBusy,
     Unavailable,
 }
 impl From<postgres::Error> for Error {

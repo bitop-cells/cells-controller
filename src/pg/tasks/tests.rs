@@ -569,7 +569,7 @@ pub(crate) fn test_task_service(writer: &Writer) {
     age_run("UPDATE operations SET started_at=now() WHERE request_id=$1");
     assert_eq!(
         writer.task_service(&g, &task, |_| false, |_, _| panic!("busy worker contacted")),
-        Err(Error::Unavailable)
+        Err(Error::ServiceBusy)
     );
     let result = writer
         .task_service(
@@ -588,6 +588,10 @@ pub(crate) fn test_task_service(writer: &Writer) {
         json!({"task_id":task,"plan_sha256":g.plan.plan_sha256,"port":8080,"untrusted_text":"test"})
     );
     assert_eq!(refused(&g), Err(Error::Conflict));
+    assert_eq!(
+        writer.task_service(&g, &task, |_| false, |_, _| panic!("duplicate dispatched")),
+        Err(Error::Conflict)
+    );
     // A different task tests the post-flight fence and unlocked dispatch.
     let next = "abcdef1234567890".repeat(2);
     writer

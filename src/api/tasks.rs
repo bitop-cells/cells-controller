@@ -110,6 +110,7 @@ pub(super) fn handle(
         Err(Error::Denied) => denied(),
         Err(Error::Unknown) => error(404, "task not found"),
         Err(Error::Conflict) => error(409, "task already recorded or transition unavailable"),
+        Err(Error::ServiceBusy) => error(429, "worker busy before dispatch, request unused"),
         Err(Error::Full) => error(429, "task queue full"),
         Err(Error::Unavailable) => failed(),
     }

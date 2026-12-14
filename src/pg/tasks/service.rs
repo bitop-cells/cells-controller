@@ -56,7 +56,14 @@ impl Writer {
             // Avoid recording an attempt on an already busy or disconnected
             // host. After the insert the key is consumed, even on a timeout.
             if !idle(&host) {
-                return Err(Error::Unavailable);
+                // Only an unused request may be reported as safe to try again.
+                if db
+                    .query_opt("SELECT 1 FROM operations WHERE request_id=$1", &[&key])?
+                    .is_some()
+                {
+                    return Err(Error::Conflict);
+                }
+                return Err(Error::ServiceBusy);
             }
             let inserted = db.execute(
                 "INSERT INTO operations(request_id,verb,host,cell_id,state,actor)

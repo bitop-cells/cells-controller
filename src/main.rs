@@ -50,6 +50,35 @@ struct Job {
     reply: SyncSender<Reply>,
     until: Instant,
 }
+impl Job {
+    fn new(
+        args: &[&str],
+        bounded: bool,
+        reply: SyncSender<Reply>,
+        now: Instant,
+    ) -> (Self, Duration) {
+        // A heartbeat or step probe can start between idle preflight and
+        // audit commit. Permit a task fetch to queue briefly behind it.
+        // Never resend after submit, including on an ambiguous timeout.
+        let (advisory, queue, wait) = match (bounded, args.first()) {
+            (true, Some(&"fetch")) => (false, 1, 12),
+            (true, _) => (true, 1, 6),
+            (false, _) => (false, 5, 95),
+        };
+        let job = Self {
+            advisory,
+            args: args.iter().map(|s| s.to_string()).collect(),
+            reply,
+            until: now + Duration::from_secs(queue),
+        };
+        (job, Duration::from_secs(wait))
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        now >= self.until
+    }
+}
+
 struct Hub {
     hosts: Vec<String>,
     sessions: Mutex<HashMap<String, Session>>,
@@ -138,30 +167,14 @@ impl Hub {
             .is_ok_and(|sessions| sessions.get(host).is_some_and(|s| s.waiting))
     }
     fn dispatch(&self, alias: &str, args: &[&str], bounded: bool) -> Reply {
-        // A heartbeat or step probe can start between idle preflight and
-        // audit commit. Permit a task fetch to queue briefly behind it.
-        // Never resend after submit, including on an ambiguous timeout.
-        let service = bounded && args.first() == Some(&"fetch");
-        let advisory = bounded && !service;
         let (reply, rx) = mpsc::sync_channel(1);
+        let (job, timeout) = Job::new(args, bounded, reply, Instant::now());
         self.sessions
             .lock()
             .unwrap()
             .get_mut(alias)
             .ok_or_else(|| missing(alias))?
-            .submit(Job {
-                advisory,
-                args: args.iter().map(|s| s.to_string()).collect(),
-                reply,
-                until: Instant::now() + Duration::from_secs(if bounded { 1 } else { 5 }),
-            })?;
-        let timeout = Duration::from_secs(if service {
-            12
-        } else if advisory {
-            6
-        } else {
-            95
-        });
+            .submit(job)?;
         let mut result = rx.recv_timeout(timeout).map_err(|_| missing(alias))??;
         if let Some(obj) = result.as_object_mut() {
             obj.insert("host".into(), json!(alias));
@@ -283,7 +296,7 @@ impl Hub {
                 };
                 match next {
                     Ok(job) => {
-                        if Instant::now() > job.until {
+                        if job.expired(Instant::now()) {
                             let _ = job
                                 .reply
                                 .send(Err(json!({"error":"host busy; request not sent"})));
@@ -436,6 +449,25 @@ mod tests {
         assert!(rx.recv().unwrap().advisory);
         assert!(session.submit(job(true)).is_err());
         session.submit(job(false)).unwrap();
+    }
+
+    #[test]
+    fn task_fetch_queues_once_with_a_short_deadline_and_normal_link_budget() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut session = Session { tx, waiting: false };
+        let now = Instant::now();
+        let fetch = ["fetch", "cell@1", "8080"];
+        let (job, wait) = Job::new(&fetch, true, mpsc::sync_channel(1).0, now);
+        assert_eq!(wait, Duration::from_secs(12));
+        session.submit(job).unwrap();
+        let job = session.prepare_wait(&rx).unwrap();
+        assert!(!job.advisory);
+        assert!(!job.expired(now + Duration::from_millis(999)));
+        assert!(job.expired(now + Duration::from_secs(1)));
+        assert!(session.prepare_wait(&rx).is_none());
+        let (operator, wait) = Job::new(&fetch, false, mpsc::sync_channel(1).0, now);
+        assert!(!operator.expired(now + Duration::from_secs(1)));
+        assert_eq!(wait, Duration::from_secs(95));
     }
 
     #[test]
