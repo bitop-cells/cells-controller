@@ -37,6 +37,8 @@ pub(super) fn exercise(w: &Writer) {
         "agent-first",
         "idle-revoke",
         "destination-expiry",
+        "source-expiry",
+        "permit-expiry",
     ]
     .into_iter()
     .enumerate()
@@ -215,6 +217,48 @@ pub(super) fn exercise(w: &Writer) {
             Err(Error::ServiceBusy)
         );
         assert_eq!(before, fingerprint(w));
+        if action == "permit-expiry" {
+            // Only the approval lapses. Neither task has spent its read.
+            assert_eq!(w.0.lock().unwrap().execute(
+                "UPDATE peer_approvals SET expires_at=clock_timestamp() WHERE destination=$1",
+                &[dst],
+            ).unwrap(), 1);
+            assert_eq!(dns(Some(live)), nx);
+            assert_eq!(refused(live, 3001, get), Err(Error::Unknown));
+            assert_eq!(before, fingerprint(w));
+            w.task_service(
+                &b,
+                dst,
+                |_| true,
+                |_, _| Ok(json!({"id":target.cell,"body":"ok"})),
+            )
+            .unwrap();
+            continue;
+        }
+        let audit = || {
+            let row =
+                w.0.lock()
+                    .unwrap()
+                    .query_one(
+                        "SELECT o.state,o.actor,o.verb,p.source,p.service,p.revoked_at IS NOT NULL
+                 FROM operations o JOIN peer_approvals p USING(request_id)
+                 WHERE p.destination=$1 AND o.request_id=$2",
+                        &[dst, &super::super::service::key(dst)],
+                    )
+                    .unwrap();
+            assert_eq!(
+                row.get::<_, String>(0),
+                if i < 2 { "ok" } else { "unconfirmed" }
+            );
+            assert_eq!(row.get::<_, String>(1), a.agent);
+            assert_eq!(row.get::<_, String>(2), "peer-service");
+            assert_eq!(row.get::<_, String>(3), *src);
+            assert_eq!(row.get::<_, String>(4), "orders");
+            assert_eq!(
+                row.get::<_, bool>(5),
+                matches!(action, "withdraw" | "idle-revoke")
+            );
+        };
         if action == "idle-revoke" {
             assert!(
                 permit
@@ -233,6 +277,7 @@ pub(super) fn exercise(w: &Writer) {
             );
             assert_eq!(dns(Some(live)), nx);
             permit.revoke(w).unwrap();
+            audit();
             assert!(rule().issue(w).is_err());
             continue;
         }
@@ -292,12 +337,12 @@ pub(super) fn exercise(w: &Writer) {
                             .execute("DELETE FROM assignments WHERE id=$1", &[&target.cell])
                             .unwrap();
                     }
-                    "destination-expiry" => {
+                    "destination-expiry" | "source-expiry" => {
                         w.0.lock()
                             .unwrap()
                             .execute(
                                 "UPDATE tasks SET deadline=clock_timestamp() WHERE task_id=$1",
-                                &[dst],
+                                &[if action == "source-expiry" { src } else { dst }],
                             )
                             .unwrap();
                     }
@@ -316,23 +361,6 @@ pub(super) fn exercise(w: &Writer) {
         assert_eq!(dns(Some(live)), nx);
         assert!(refused(live, 3001, get).is_err());
         assert!(rule().issue(w).is_err());
-        let row =
-            w.0.lock()
-                .unwrap()
-                .query_one(
-                    "SELECT state,actor,verb FROM operations WHERE request_id=$1",
-                    &[&super::super::service::key(dst)],
-                )
-                .unwrap();
-        assert_eq!(
-            row.get::<_, String>(0),
-            if i < 2 { "ok" } else { "unconfirmed" }
-        );
-        assert_eq!(row.get::<_, String>(1), a.agent);
-        assert_eq!(row.get::<_, String>(2), "peer-service");
-        let receipt=w.0.lock().unwrap().query_one("SELECT source,service,revoked_at IS NOT NULL FROM peer_approvals WHERE destination=$1 AND request_id=$2",&[dst,&super::super::service::key(dst)]).unwrap();
-        assert_eq!(receipt.get::<_, String>(0), *src);
-        assert_eq!(receipt.get::<_, String>(1), "orders");
-        assert_eq!(receipt.get::<_, bool>(2), action == "withdraw");
+        audit();
     }
 }
