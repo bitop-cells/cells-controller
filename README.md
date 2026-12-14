@@ -73,6 +73,45 @@ content are never returned. More than 32 agents, more than 8 listed cells on
 any runner, or any malformed or ambiguous row fails with 503 rather than a
 partial view. The controller calls no worker and writes no ledger row.
 
+## Internet sandboxes
+
+A dedicated service runner with an explicit `compute_owner` may also carry
+`"compute_network": "internet"` in `accounts.json`. Any other value, `null`,
+or the field on any other account rejects the whole roster at load, as does
+`deploy/schedule.py`. Without the field nothing changes. `GET /v1/me`
+reports `"compute_network": "internet"` only for such an approved runner.
+
+`POST /v1/cells` accepts `"network": "internet"` only from that runner or the
+operator. The runner's request must start immediately (`"start": true`),
+use the Ubuntu 24.04 image on a private AMD64 site, stay within the normal
+runner bounds (1 vCPU, 1 GiB, 4 GiB disk, 1 hour), and be named `sandbox-`
+plus the first 12 hex digits of its `Idempotency-Key`. Managers, task and
+project runners, and linked runners without the opt-in get 403 before any
+intent is recorded. Preview stays offline.
+
+The ledger records each launch's network and name with its intent, before
+dispatch, and a trigger keeps them immutable. A clone with no worker flags
+records `inherited`. `POST /v1/cells/{id}/start` and `exec` and file
+transfers then require current approval when the Cell's launch was
+`internet` or `inherited` or its assignment is unknown. A manager cannot
+restart such a guest. A runner whose approval is withdrawn keeps stop,
+delete and status only. The check shares the existing ownership read (one
+for a manager's start) and calls no worker. The operator is unrestricted.
+
+### Internet rollout and rollback
+
+Deploy workers and `cells-core` with internet support first. Deploy this
+controller with the existing roster so the ledger columns exist. Install a reviewed, expiring
+[worker policy](https://github.com/bitop-cells/cells-runtime#trusted-compute-internet-profile)
+on eligible workers. Check that the owner intends omitted network choices
+in the new compute MCP to enable internet for AMD64 Ubuntu. Then add
+`compute_network` to one linked runner, restart the controller and check
+`/v1/me` for it and for an unmapped runner. To withdraw, remove the field
+and restart. Existing guests stay but only the operator can start them or
+use them. Delete them to stop their network use. Delete every internet guest
+before starting an older controller, worker or MCP client. An older controller ignores the record
+and lets a manager restart them, and it rejects a roster with this field.
+
 ## Offline tooling
 
 Use Python cryptography 50.

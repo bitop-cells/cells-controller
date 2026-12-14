@@ -35,6 +35,10 @@ pub(super) fn identity(account: &Account, actor: &str) -> Answer {
         Role::Member => me["task_owner"] = json!(actor),
         Role::Runner => {
             me["file_transfer"] = json!("chunks-v1");
+            // Advertise only the approval checked at launch, never a request.
+            if account.internet_runner() {
+                me["compute_network"] = json!(super::internet::NETWORK);
+            }
             if let Some(g) = &account.grant {
                 me["task_worker"] = json!(true);
                 me["cooperative_cancel"] = json!(true);
@@ -151,6 +155,7 @@ mod tests {
                 kind: "service".into(),
                 quota: 1,
                 compute_owner: None,
+                compute_network: None,
                 grant: Some(Arc::new(g)),
             };
             let body = identity(&account, "runner")
@@ -201,6 +206,7 @@ mod tests {
                         kind: "service".into(),
                         quota,
                         compute_owner: None,
+                        compute_network: None,
                         grant: Some(g.clone()),
                     },
                 );

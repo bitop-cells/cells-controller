@@ -1,5 +1,6 @@
 //! Private HTTPS adapter. Roles come from pinned certificates, never headers.
 //! No endpoint accepts arbitrary argv. Each connection serves a single request.
+mod internet;
 mod tasks;
 mod transfer;
 use super::*;
@@ -42,6 +43,10 @@ struct Account {
     quota: u16,
     #[serde(default, deserialize_with = "optional_string")]
     compute_owner: Option<String>,
+    /// Optional, only "internet", only with an explicit compute_owner.
+    /// Absent keeps the offline dedicated runner unchanged.
+    #[serde(default, deserialize_with = "optional_string")]
+    compute_network: Option<String>,
     #[serde(skip)]
     grant: Option<Arc<pg::tasks::Grant>>,
 }
@@ -54,6 +59,10 @@ impl Account {
                     && cells_core::compute::label(owner)
                     && owner != "operator"
             })
+            && self
+                .compute_network
+                .as_deref()
+                .is_none_or(|n| n == internet::NETWORK && self.compute_owner.is_some())
             && match self.role {
                 Role::Member => self.kind == "user" && self.quota == 0,
                 Role::Submitter => self.kind == "service" && self.quota == 0,
@@ -69,6 +78,7 @@ impl Account {
             && self.kind == "user"
             && self.quota == 0
             && self.compute_owner.is_none()
+            && self.compute_network.is_none()
             && self.grant.is_none()
     }
 }
@@ -96,9 +106,16 @@ type Roster = BTreeMap<String, Account>;
 fn validate_compute_owners(map: &Roster) -> io::Result<()> {
     for (name, acct) in map {
         let Some(owner) = acct.compute_owner.as_deref() else {
+            if acct.compute_network.is_some() {
+                return Err(fail("invalid compute_network"));
+            }
             continue;
         };
         if !acct.dedicated_runner()
+            || acct
+                .compute_network
+                .as_deref()
+                .is_some_and(|n| n != internet::NETWORK)
             || !cells_core::compute::label(owner)
             || owner == name
             || !map.get(owner).is_some_and(Account::member)
@@ -135,6 +152,7 @@ fn roster(hub: &Hub) -> io::Result<Roster> {
             kind: "user".into(),
             quota: 0,
             compute_owner: None,
+            compute_network: None,
             grant: None,
         },
     );
@@ -291,6 +309,43 @@ fn preview(hub: &Hub, actor: &str, account: &Account, key: Option<&str>, body: V
     reply(200, json!(result))
 }
 
+/// Decide a launch before any intent is recorded or worker is called.
+#[allow(clippy::too_many_arguments)]
+fn authorize_launch(
+    hub: &Hub,
+    account: &Account,
+    admin: bool,
+    key: &str,
+    name: &str,
+    start: bool,
+    obj: &serde_json::Map<String, Value>,
+    spec: &Launch,
+) -> Result<(), Answer> {
+    if spec.network == internet::NETWORK {
+        // Never a task, project or manager launch. The operator keeps root authority.
+        if !admin && !internet::launch_allowed(account, key, name, start, obj, spec) {
+            return Err(denied());
+        }
+    } else if account.role == Role::Runner && !runner_allowed(spec) {
+        let (Some(g), Some(writer)) = (&account.grant, &hub.writer) else {
+            return Err(denied());
+        };
+        let authorized = if private_task_run(start, obj.get("arch"), spec) {
+            writer.private_launch(g, key, spec)
+        } else if extended_task_run(start, obj.get("arch"), spec) {
+            writer.extended_launch(g, key, spec)
+        } else {
+            return Err(denied());
+        };
+        match authorized {
+            Ok(true) => (),
+            Ok(false) => return Err(denied()),
+            Err(_) => return Err(failed()),
+        }
+    }
+    Ok(())
+}
+
 fn route(
     hub: &Hub,
     actor: &str,
@@ -411,22 +466,8 @@ fn route(
             // Require site metadata even if the controller has no site map.
             command.extend(["--trust".into(), "private".into()]);
         }
-        if account.role == Role::Runner && !runner_allowed(&spec) {
-            let (Some(g), Some(writer)) = (&account.grant, &hub.writer) else {
-                return denied();
-            };
-            let authorized = if private_task_run(start, obj.get("arch"), &spec) {
-                writer.private_launch(g, key, &spec)
-            } else if extended_task_run(start, obj.get("arch"), &spec) {
-                writer.extended_launch(g, key, &spec)
-            } else {
-                return denied();
-            };
-            match authorized {
-                Ok(true) => (),
-                Ok(false) => return denied(),
-                Err(_) => return failed(),
-            }
+        if let Err(answer) = authorize_launch(hub, account, admin, key, name, start, obj, &spec) {
+            return answer;
         }
         return outcome(call(
             &command.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -460,7 +501,8 @@ fn route(
                 };
             }
             // The writer enforces active ownership and resolves the host together.
-            return match writer.transfer(actor, key, &args, |host, cmd| {
+            let networked = admin || account.internet_runner();
+            return match writer.transfer(actor, key, &args, networked, |host, cmd| {
                 if !hub.hosts.iter().any(|h| h == host) {
                     return Err(missing(host));
                 }
@@ -471,10 +513,13 @@ fn route(
                 Err(e) => outcome(Err(e)),
             };
         }
-        if !fleet {
-            match pg::owns(&dir, actor, id) {
-                Ok(true) => (),
-                Ok(false) => return denied(),
+        // A start or exec can resume use of an internet guest. Check its
+        // recorded launch network together with ownership in one ledger read.
+        let guarded = matches!((method, rest), ("POST", ["start" | "exec"]));
+        if !admin && (!fleet || guarded) {
+            match pg::access(&dir, actor, id) {
+                Ok(a) if internet::permits(fleet, account.internet_runner(), guarded, a) => (),
+                Ok(_) => return denied(),
                 Err(_) => return failed(),
             }
         }
@@ -548,6 +593,17 @@ impl Account {
             && self.kind == "service"
             && self.grant.is_none()
             && (1..=8).contains(&self.quota)
+    }
+
+    /// An explicitly member-linked dedicated runner approved for internet.
+    /// Repeats every roster condition so a later change cannot widen it.
+    fn internet_runner(&self) -> bool {
+        self.compute_network.as_deref() == Some(internet::NETWORK)
+            && self
+                .compute_owner
+                .as_deref()
+                .is_some_and(|o| cells_core::compute::label(o) && o != "operator")
+            && self.dedicated_runner()
     }
 }
 
@@ -855,6 +911,7 @@ mod tests {
                 kind: kind.into(),
                 quota,
                 compute_owner: None,
+                compute_network: None,
                 grant: None,
             }
             .valid_for_roster()
@@ -946,6 +1003,7 @@ mod tests {
             kind: kind.into(),
             quota,
             compute_owner: None,
+            compute_network: None,
             grant,
         };
         let status = |a: &Account, method, key, body: Value| {
@@ -995,6 +1053,7 @@ mod tests {
                 kind: kind.into(),
                 quota: 0,
                 compute_owner: None,
+                compute_network: None,
                 grant: None,
             };
             assert!(account.valid_for_roster());
@@ -1028,6 +1087,7 @@ mod tests {
                     kind: "service".into(),
                     quota: 1,
                     compute_owner: None,
+                    compute_network: None,
                     grant: None,
                 },
                 "POST",
@@ -1289,6 +1349,7 @@ mod tests {
             kind: kind.into(),
             quota,
             compute_owner: compute_owner.map(str::to_owned),
+            compute_network: None,
             grant,
         };
         let mut map = Roster::new();

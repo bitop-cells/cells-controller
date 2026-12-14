@@ -63,7 +63,8 @@ def main():
         require(re.fullmatch("[a-z][a-z0-9-]{0,24}", name) and name != "operator"
                 and not name.endswith("-") and "api-"+name not in peers
                 and isinstance(rule, dict)
-                and {"role","kind","quota"} <= set(rule) <= {"role","kind","quota","compute_owner"}
+                and {"role","kind","quota"} <= set(rule)
+                    <= {"role","kind","quota","compute_owner","compute_network"}
                 and rule["kind"] in ("service","user")
                 and rule["role"] in ("viewer","runner","manager","member","submitter")
                 and (rule["role"] not in ("manager","member") or rule["kind"] == "user")
@@ -71,7 +72,11 @@ def main():
                 and (1 <= rule["quota"] <= 8 if rule["role"] in ("runner","manager") else rule["quota"] == 0)
                 and ("compute_owner" not in rule
                      or (isinstance(rule["compute_owner"], str)
-                         and rule["role"] == "runner" and rule["kind"] == "service")),
+                         and rule["role"] == "runner" and rule["kind"] == "service"))
+                # Internet is an explicit opt-in for a member-linked dedicated runner.
+                and ("compute_network" not in rule
+                     or (rule["compute_network"] == "internet" and type(rule["compute_network"]) is str
+                         and "compute_owner" in rule)),
                 "invalid API account")
     for name, rule in accounts.items():
         if "compute_owner" in rule:

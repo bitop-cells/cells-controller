@@ -1,5 +1,7 @@
 //! PostgreSQL storage for the single-writer service. Connections use
 //! verified server names and the dedicated CNPG CA. No URI in argv or logs.
+#[cfg(test)]
+mod network;
 mod sandboxes;
 pub mod tasks;
 mod upload;
@@ -13,6 +15,22 @@ use rustls::{
 use serde_json::{Value, json};
 use std::{fs, io, path::Path, time::Duration};
 use tokio_postgres_rustls::MakeRustlsConnect;
+
+/// A Cell whose recorded launch may have internet: an explicit internet
+/// launch or a clone that inherited its snapshot's network. An unresolved
+/// launch (no Cell ID) matches the current assignment by its launch name.
+macro_rules! restricted_launch {
+    ($cell:literal) => {
+        concat!(
+            "EXISTS(SELECT FROM operations l WHERE l.network IN ('internet','inherited')
+              AND l.verb IN ('create','run','clone') AND (l.cell_id=",
+            $cell,
+            " OR (l.cell_id IS NULL AND EXISTS(SELECT FROM assignments n WHERE n.id=",
+            $cell,
+            " AND n.name=l.launch_name))))"
+        )
+    };
+}
 
 fn db_error(_: postgres::Error) -> io::Error {
     io::Error::other("PostgreSQL request failed")
@@ -90,6 +108,7 @@ impl Writer {
         actor: &str,
         key: &str,
         command: &[&str],
+        networked: bool,
         send: impl FnOnce(&str, &[&str]) -> Result<Value, Value>,
     ) -> Result<Option<Value>, Value> {
         let [verb @ ("put" | "get"), reference, ..] = command else {
@@ -103,18 +122,24 @@ impl Writer {
         }
         let unavailable = || json!({"error":"ledger unavailable; verify outcome","request_id":key});
         // Check the writer session and resolve the assignment in one round trip.
-        const DESTINATION: &str = "SELECT NOT pg_is_in_recovery(),
+        // Without current approval, never reach a guest launched with internet.
+        const DESTINATION: &str = concat!(
+            "SELECT NOT pg_is_in_recovery(),
             (SELECT a.host FROM assignments a WHERE a.id=$1
               AND ($2='operator' OR EXISTS
               (SELECT 1 FROM ownership o WHERE o.cell_id=a.id AND o.host=a.host
-               AND o.actor=$2 AND o.released_at IS NULL)))";
+               AND o.actor=$2 AND o.released_at IS NULL))
+              AND ($3 OR NOT ",
+            restricted_launch!("a.id"),
+            "))"
+        );
         let host = {
             let mut db = self.0.lock().map_err(|_| unavailable())?;
-            let row = Self::primary(db.query_one(DESTINATION, &[&cid, &actor]).ok());
+            let row = Self::primary(db.query_one(DESTINATION, &[&cid, &actor, &networked]).ok());
             let Some(host) = row.get::<_, Option<String>>(1) else {
                 return Ok(None);
             };
-            claim(&mut db, key, actor, 0, verb, Some(&host), Some(cid))?;
+            claim(&mut db, key, actor, 0, verb, Some(&host), Some(cid), None)?;
             host
         };
         let receipt = upload::Receipt::for_command(key, command);
@@ -228,8 +253,33 @@ impl Ledger {
         tx.commit().map_err(db_error)
     }
 }
-pub fn owns(dir: &Path, actor: &str, cell: &str) -> io::Result<bool> {
-    Ok(connect(dir)?.query_one("SELECT EXISTS(SELECT FROM ownership WHERE actor=$1 AND cell_id=$2 AND released_at IS NULL)",&[&actor,&cell]).map_err(db_error)?.get(0))
+/// The caller's active ownership and whether starting or executing in the
+/// Cell needs internet approval. A Cell without an assignment is restricted:
+/// the router cannot reach it, and its launch cannot be established.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CellAccess {
+    pub owns: bool,
+    pub restricted: bool,
+}
+const ACCESS: &str = concat!(
+    "SELECT EXISTS(SELECT FROM ownership WHERE actor=$1 AND cell_id=$2 AND released_at IS NULL),
+     NOT EXISTS(SELECT FROM assignments WHERE id=$2) OR ",
+    restricted_launch!("$2")
+);
+fn cell_access(
+    db: &mut impl postgres::GenericClient,
+    actor: &str,
+    cell: &str,
+) -> io::Result<CellAccess> {
+    let row = db.query_one(ACCESS, &[&actor, &cell]).map_err(db_error)?;
+    Ok(CellAccess {
+        owns: row.get(0),
+        restricted: row.get(1),
+    })
+}
+/// One read in place of the former ownership check. No worker call.
+pub fn access(dir: &Path, actor: &str, cell: &str) -> io::Result<CellAccess> {
+    cell_access(&mut connect(dir)?, actor, cell)
 }
 pub fn activity(dir: &Path, cursor: i64) -> io::Result<Vec<Value>> {
     let rows=connect(dir)?.query("SELECT cursor,extract(epoch from recorded_at)::bigint,request_id,actor,verb,host,cell_id,state FROM activity WHERE cursor>$1 ORDER BY cursor LIMIT 100",&[&cursor]).map_err(db_error)?;
@@ -250,6 +300,7 @@ pub(super) const COUNT_ACTIVE_ACTORS: &str = concat!(
     " GROUP BY actor"
 );
 
+#[allow(clippy::too_many_arguments)]
 fn claim(
     db: &mut Client,
     token: &str,
@@ -258,11 +309,13 @@ fn claim(
     verb: &str,
     target: Option<&str>,
     cid: Option<&str>,
+    launch: Option<Launch<'_>>,
 ) -> Result<(), Value> {
     let failure =
         |_: postgres::Error| json!({"error":"unable to record intent","request_id":token});
+    let (network, name) = (launch.map(|l| l.network), launch.map(|l| l.name));
     let mut tx = db.transaction().map_err(failure)?;
-    let inserted=tx.execute("INSERT INTO operations(request_id,verb,host,cell_id,state,actor) VALUES ($1,$2,$3,$4,'dispatched',$5) ON CONFLICT DO NOTHING",&[&token,&verb,&target,&cid,&actor]).map_err(failure)?;
+    let inserted=tx.execute("INSERT INTO operations(request_id,verb,host,cell_id,state,actor,network,launch_name) VALUES ($1,$2,$3,$4,'dispatched',$5,$6,$7) ON CONFLICT DO NOTHING",&[&token,&verb,&target,&cid,&actor,&network,&name]).map_err(failure)?;
     if inserted != 1 {
         return Err(json!({"error":"request already recorded; check events","request_id":token}));
     }
@@ -284,6 +337,49 @@ fn claim(
         .map_err(failure)?;
     }
     tx.commit().map_err(failure)
+}
+
+/// The network and name a launch requests, recorded before dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Launch<'a> {
+    network: &'a str,
+    name: &'a str,
+}
+impl<'a> Launch<'a> {
+    /// The router dispatches only a launch core accepts; record any other
+    /// value as invalid. Core refuses a duplicate flag, but record internet
+    /// if any pair asks for it. Placement filters never reach the worker, so
+    /// a clone with no other flags keeps its snapshot's network.
+    fn of(command: &[&'a str]) -> Option<Self> {
+        let (name, flags, clone) = match command {
+            ["create" | "run", name, flags @ ..] => (*name, flags, false),
+            ["clone", _, name, flags @ ..] => (*name, flags, true),
+            _ => return None,
+        };
+        let mut network = None;
+        let mut forwarded = false;
+        for pair in flags.chunks(2) {
+            let placement = pair[0]
+                .strip_prefix("--")
+                .is_some_and(|k| matches!(k, "region" | "zone" | "pool" | "arch" | "trust"));
+            forwarded |= !placement;
+            if let ["--network", value] = pair {
+                let value = match *value {
+                    v @ ("none" | "private" | "packages" | "internet") => v,
+                    _ => "invalid",
+                };
+                if network != Some("internet") {
+                    network = Some(value);
+                }
+            }
+        }
+        let network = network.unwrap_or(if clone && !forwarded {
+            "inherited"
+        } else {
+            "none"
+        });
+        Some(Self { network, name })
+    }
 }
 
 fn id(s: &str) -> bool {
@@ -390,7 +486,17 @@ pub fn operate(
         .get(1)
         .map(|s| s.split_once('@').map_or(*s, |(id, _)| id))
         .filter(|s| cell_id(s));
-    claim(&mut db, token, principal.0, principal.1, verb, target, cid)?;
+    let launch = Launch::of(command);
+    claim(
+        &mut db,
+        token,
+        principal.0,
+        principal.1,
+        verb,
+        target,
+        cid,
+        launch,
+    )?;
     let mut result = match crate::sites::select(command, router.hosts, explicit, sites) {
         Ok((forward, hosts)) => crate::router::Router {
             hosts: &hosts,
@@ -532,7 +638,7 @@ mod tests {
         let rejected = "1".repeat(32);
         let lost = "2".repeat(32);
         let blocked = "3".repeat(32);
-        claim(&mut db, &rejected, actor, 1, "run", None, None).unwrap();
+        claim(&mut db, &rejected, actor, 1, "run", None, None, None).unwrap();
         let refusal =
             json!({"host":"worker","admission_refused":true,"error":"insufficient host capacity"});
         finish(
@@ -545,8 +651,8 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(claim(&mut db, &rejected, actor, 1, "run", None, None).is_err());
-        claim(&mut db, &lost, actor, 1, "run", None, None).unwrap();
+        assert!(claim(&mut db, &rejected, actor, 1, "run", None, None, None).is_err());
+        claim(&mut db, &lost, actor, 1, "run", None, None, None).unwrap();
         let timeout = json!({"host":"worker","error":"host disconnected or outcome unknown"});
         finish(
             &mut db,
@@ -559,7 +665,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            claim(&mut db, &blocked, actor, 1, "run", None, None).unwrap_err()["error"],
+            claim(&mut db, &blocked, actor, 1, "run", None, None, None).unwrap_err()["error"],
             "quota exceeded"
         );
         let row = db
@@ -624,7 +730,7 @@ mod tests {
         let lookup = |who: &str, args: &[&str]| writer.put_receipt(who, &token, args).unwrap();
         assert!(lookup(actor, &put).is_none());
         writer
-            .transfer(actor, &token, &put, |_, _| {
+            .transfer(actor, &token, &put, false, |_, _| {
                 assert!(lookup(actor, &put).is_none());
                 Ok(json!({"id":cid,"offset":3,"complete":true}))
             })
@@ -638,7 +744,7 @@ mod tests {
         assert!(lookup("operator", &put).is_none());
         assert!(
             writer
-                .transfer(actor, &token, &put, |_, _| panic!())
+                .transfer(actor, &token, &put, false, |_, _| panic!())
                 .is_err()
         );
         for (i, changed) in [
@@ -656,7 +762,7 @@ mod tests {
         let bad = "b".repeat(32);
         assert!(
             writer
-                .transfer(actor, &bad, &put, |_, _| Ok(
+                .transfer(actor, &bad, &put, false, |_, _| Ok(
                     json!({"id":cid,"offset":2,"complete":true})
                 ))
                 .is_err()
@@ -665,11 +771,13 @@ mod tests {
         let cmd = ["get", &reference, "report.txt", "0"];
         let key = "4".repeat(32);
         assert_eq!(
-            writer.transfer("bob", &key, &cmd, |_, _| panic!()).unwrap(),
+            writer
+                .transfer("bob", &key, &cmd, false, |_, _| panic!())
+                .unwrap(),
             None
         );
         let result = writer
-            .transfer(actor, &key, &cmd, |host, args| {
+            .transfer(actor, &key, &cmd, false, |host, args| {
                 assert_eq!(host, "worker");
                 assert_eq!(args, cmd);
                 assert!(writer.0.try_lock().is_ok());
@@ -678,11 +786,15 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(result["request_id"], key);
-        assert!(writer.transfer(actor, &key, &cmd, |_, _| panic!()).is_err());
+        assert!(
+            writer
+                .transfer(actor, &key, &cmd, false, |_, _| panic!())
+                .is_err()
+        );
         let next = "5".repeat(32);
         assert!(
             writer
-                .transfer(actor, &next, &cmd, |_, _| Ok(json!({"id":"other"})))
+                .transfer(actor, &next, &cmd, false, |_, _| Ok(json!({"id":"other"})))
                 .is_err()
         );
         let mut db = writer.0.lock().unwrap();
@@ -698,7 +810,7 @@ mod tests {
         drop(db);
         assert_eq!(
             writer
-                .transfer(actor, &"6".repeat(32), &cmd, |_, _| panic!())
+                .transfer(actor, &"6".repeat(32), &cmd, false, |_, _| panic!())
                 .unwrap(),
             None
         );
@@ -708,5 +820,6 @@ mod tests {
         let mut ledger = Ledger(listing);
         sandboxes::test_sandboxes(&writer, &mut ledger);
         sandboxes::test_workspace(&writer, &mut ledger);
+        network::test_launch_network(&writer);
     }
 }

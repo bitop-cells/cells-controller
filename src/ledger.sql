@@ -109,3 +109,19 @@ CREATE TABLE IF NOT EXISTS task_events (
 );
 ALTER TABLE task_events ADD COLUMN IF NOT EXISTS cancel_request boolean NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS task_events_history ON task_events(task_id,seq);
+-- The launch network and name are recorded with the intent, before dispatch,
+-- and never change. NULL on legacy rows and on other verbs. A clone without
+-- explicit flags records 'inherited' because it keeps its snapshot's network.
+ALTER TABLE operations ADD COLUMN IF NOT EXISTS network text;
+ALTER TABLE operations ADD COLUMN IF NOT EXISTS launch_name text;
+CREATE OR REPLACE FUNCTION cells_launch_record() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF NEW.network IS DISTINCT FROM OLD.network OR NEW.launch_name IS DISTINCT FROM OLD.launch_name THEN
+   RAISE EXCEPTION 'launch record is immutable';
+ END IF;
+ RETURN NEW;
+END $$;
+CREATE OR REPLACE TRIGGER launch_record BEFORE UPDATE OF network,launch_name
+ ON operations FOR EACH ROW EXECUTE FUNCTION cells_launch_record();
+CREATE INDEX IF NOT EXISTS operations_restricted_launch ON operations(cell_id)
+ WHERE network IN ('internet','inherited');

@@ -229,7 +229,7 @@ pub(super) fn test_sandboxes(writer: &Writer, ledger: &mut super::Ledger) {
     let launch = |actor: &str, key: &str, cell: Option<&str>, name: &str, host: &str, ok: bool| {
         let mut db = writer.0.lock().unwrap();
         // A lowered roster quota can leave more live rows than the current limit.
-        claim(&mut db, key, actor, 16, "run", None, None).unwrap();
+        claim(&mut db, key, actor, 16, "run", None, None, None).unwrap();
         if let Some(cell) = cell {
             db.execute(
                 "INSERT INTO assignments(name,host,id) VALUES ($1,$2,$3)",
@@ -258,7 +258,18 @@ pub(super) fn test_sandboxes(writer: &Writer, ledger: &mut super::Ledger) {
     writer
         .0
         .lock()
-        .map(|mut db| claim(&mut db, &key('8', '4'), "sandboxer", 8, "run", None, None))
+        .map(|mut db| {
+            claim(
+                &mut db,
+                &key('8', '4'),
+                "sandboxer",
+                8,
+                "run",
+                None,
+                None,
+                None,
+            )
+        })
         .unwrap()
         .unwrap();
     let (k5, c5) = (key('7', '5'), cell('7'));
@@ -304,6 +315,7 @@ pub(super) fn test_sandboxes(writer: &Writer, ledger: &mut super::Ledger) {
             "delete",
             Some("worker"),
             Some(&c2),
+            None,
         )
         .unwrap();
         // The worker's row is still present until the next reconciliation.
@@ -407,7 +419,7 @@ pub(super) fn test_workspace(writer: &Writer, ledger: &mut super::Ledger) {
                   release: bool,
                   started_at: Option<f64>| {
         let mut db = writer.0.lock().unwrap();
-        claim(&mut db, k, actor, 16, verb, None, None).unwrap();
+        claim(&mut db, k, actor, 16, verb, None, None, None).unwrap();
         if let Some(ts) = started_at {
             db.execute(
                 "UPDATE operations SET started_at=to_timestamp($2) WHERE request_id=$1",
@@ -487,7 +499,7 @@ pub(super) fn test_workspace(writer: &Writer, ledger: &mut super::Ledger) {
     let k_pending = key(0x2003);
     {
         let mut db = writer.0.lock().unwrap();
-        claim(&mut db, &k_pending, "ws-alpha", 16, "run", None, None).unwrap();
+        claim(&mut db, &k_pending, "ws-alpha", 16, "run", None, None, None).unwrap();
     }
     let (k_unconf, c_unconf) = (key(0x2004), cell(0x2004));
     launch(
@@ -671,6 +683,7 @@ pub(super) fn test_workspace(writer: &Writer, ledger: &mut super::Ledger) {
             "delete",
             Some("worker"),
             Some(&c2),
+            None,
         )
         .unwrap();
         finish(&mut db, &del, Some("worker"), Some(&c2), "ok", false, None).unwrap();

@@ -66,6 +66,21 @@ class RosterTest(unittest.TestCase):
                   "agent": {"role": "runner", "kind": "service", "quota": 1, "compute_owner": ""}}, False),
                 ({"alice": {"role": "member", "kind": "user", "quota": 0},
                   "agent": {"role": "runner", "kind": "service", "quota": 1, "compute_owner": "operator"}}, False),
+                ({"alice": {"role": "member", "kind": "user", "quota": 0},
+                  "agent": {"role": "runner", "kind": "service", "quota": 2, "compute_owner": "alice",
+                            "compute_network": "internet"}}, True),
+                ({"alice": {"role": "member", "kind": "user", "quota": 0},
+                  "agent": {"role": "runner", "kind": "service", "quota": 2,
+                            "compute_network": "internet"}}, False),
+                *[({"alice": {"role": "member", "kind": "user", "quota": 0},
+                    "agent": {"role": "runner", "kind": "service", "quota": 2, "compute_owner": "alice",
+                              "compute_network": bad}}, False)
+                  for bad in [None, "", "Internet", "none", "private", "packages", True, 1, ["internet"]]],
+                ({"alice": {"role": "member", "kind": "user", "quota": 0, "compute_network": "internet"}}, False),
+                ({"mgr": {"role": "manager", "kind": "user", "quota": 2, "compute_network": "internet"}}, False),
+                ({"alice": {"role": "member", "kind": "user", "quota": 0},
+                  "agent": {"role": "runner", "kind": "user", "quota": 1, "compute_owner": "alice",
+                            "compute_network": "internet"}}, False),
             ]):
                 folder = f"owner-{index}"
                 (base/"accounts.json").write_text(json.dumps(accounts))
