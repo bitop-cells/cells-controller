@@ -99,6 +99,14 @@ impl Grant {
             alive: Arc::new(AtomicBool::new(true)),
         })
     }
+    /// Advisory liveness only. Opening a stream still requires both controls.
+    pub fn active(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+            && Instant::now() < self.deadline
+            && clock().is_ok_and(|now| {
+                (self.policy.issued_at..self.policy.expires_at).contains(&now.as_secs())
+            })
+    }
     pub fn revoke(&self) {
         self.alive.store(false, Ordering::Release);
     }

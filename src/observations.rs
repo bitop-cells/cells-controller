@@ -104,7 +104,14 @@ pub(super) fn before(hub: &Hub, alias: &str, args: &[String]) -> Option<(Instant
     match args.first()?.as_str() {
         "list" if args.len() == 1 => Some((Instant::now(), now()?)),
         "start" | "stop" | "delete" | "create" | "run" | "clone" => {
-            hub.sessions.lock().ok()?.get_mut(alias)?.inventory = Inventory::default();
+            let mut sessions = hub.sessions.lock().ok()?;
+            let session = sessions.get_mut(alias)?;
+            session.inventory = Inventory::default();
+            session.stream_epoch = Arc::new(());
+            None
+        }
+        "project-open" | "project-close" | "project-split" => {
+            hub.sessions.lock().ok()?.get_mut(alias)?.stream_epoch = Arc::new(());
             None
         }
         _ => None,

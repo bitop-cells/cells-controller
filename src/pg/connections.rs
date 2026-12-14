@@ -28,6 +28,22 @@ pub struct Held {
     pub confirmed: bool,
 }
 
+/// A held open and its original policy. `current` confirms only the ledger
+/// snapshot. Live stream state still requires a worker observation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamTarget {
+    pub key: String,
+    pub policy: Policy,
+    pub current: bool,
+}
+
+struct Open<'a> {
+    key: &'a str,
+    host: &'a str,
+    policy: Policy,
+    confirmed: bool,
+}
+
 pub(super) fn held(tx: &mut Transaction<'_>, actor: &str, owner: &str, name: &str) -> Result<bool> {
     // Include a clock-skew margin after the worker's hard deadline.
     Ok(tx
@@ -88,6 +104,15 @@ fn intent(tx: &mut Transaction<'_>, key: &str, actor: &str, verb: &str) -> Resul
         return Err(Error::Recorded);
     }
     Ok(())
+}
+
+fn verify(tx: &mut Transaction<'_>, host: &str, p: &Policy) -> Result<bool> {
+    if host == SPLIT {
+        project_network::verify_relay(tx, &p.runner, &p.owner, p)
+    } else {
+        project_network::verify(tx, &p.runner, &p.owner, host, p)
+    }
+    .map_err(|_| Error::Unavailable)
 }
 
 impl Writer {
@@ -234,12 +259,7 @@ impl Writer {
             return Err(Error::Conflict);
         }
         sandboxes::assigned_ids(&mut tx, actor, true).map_err(|_| Error::Unavailable)?;
-        let current = if hosts.is_some() {
-            project_network::verify_relay(&mut tx, actor, owner, p)
-        } else {
-            project_network::verify(&mut tx, actor, owner, host, p)
-        };
-        if !current.map_err(|_| Error::Unavailable)? {
+        if !verify(&mut tx, host, p)? {
             return Err(Error::Conflict);
         }
         let raw = serde_json::to_string(p).map_err(|_| Error::Unavailable)?;
@@ -250,13 +270,49 @@ impl Writer {
         tx.commit()?;
         Ok(())
     }
+
     /// Grants a withdrawal can still target, as of one primary clock reading.
     /// No member or approval requirement, so a held grant stays discoverable
     /// after a stop or release. One read-only snapshot; any malformed row
     /// fails the whole read.
     pub fn connections(&self, actor: &str, owner: &str) -> Result<(u64, Vec<Held>)> {
+        self.read_connections(actor, owner, false, |_, open| {
+            Ok(Held {
+                name: open.policy.project.name,
+                revision: open.policy.project.revision,
+                rules: open.policy.rules,
+                expires_at: open.policy.expires_at,
+                confirmed: open.confirmed,
+            })
+        })
+    }
+
+    /// List unclosed, unexpired grants in project name order. Keep unconfirmed
+    /// and drifted grants visible with `current = false`, even if the project
+    /// has changed revision or retired. Verify in the same read-only snapshot.
+    pub fn stream_targets(&self, actor: &str, owner: &str) -> Result<(u64, Vec<StreamTarget>)> {
+        self.read_connections(actor, owner, true, |tx, open| {
+            if !id(open.key) {
+                return Err(Error::Unavailable);
+            }
+            let current = open.confirmed && verify(tx, open.host, &open.policy)?;
+            Ok(StreamTarget {
+                key: open.key.to_owned(),
+                policy: open.policy,
+                current,
+            })
+        })
+    }
+
+    fn read_connections<T>(
+        &self,
+        actor: &str,
+        owner: &str,
+        include_stale: bool,
+        map: impl Fn(&mut Transaction<'_>, Open<'_>) -> Result<T>,
+    ) -> Result<(u64, Vec<T>)> {
         projects::namespace(actor, owner)?;
-        let read = |tx: &mut Transaction<'_>| -> Result<(u64, Vec<Held>)> {
+        let read = |tx: &mut Transaction<'_>| -> Result<(u64, Vec<T>)> {
             let now: i64 = tx
                 .query_one(
                     "SELECT floor(extract(epoch FROM clock_timestamp()))::bigint",
@@ -269,34 +325,35 @@ impl Writer {
                 "SELECT c.name,c.revision,c.host,c.policy::text,
                  floor(extract(epoch FROM c.expires_at))::bigint,
                  extract(epoch FROM c.expires_at)=floor(extract(epoch FROM c.expires_at)),
-                 o.verb,o.actor,o.state,c.hosts
+                 o.verb,o.actor,o.state,c.hosts,c.request_id
                  FROM project_connections c
                  JOIN projects p ON p.actor=c.actor AND p.owner=c.owner AND p.name=c.name
-                  AND p.retired_at IS NULL AND p.revision=c.revision
+                  AND ($5 OR (p.retired_at IS NULL AND p.revision=c.revision))
                  JOIN operations o ON o.request_id=c.request_id
                  WHERE c.actor=$1 AND c.owner=$2 AND c.closed_by IS NULL
                   AND c.expires_at > to_timestamp($3::bigint)
                  ORDER BY c.name COLLATE \"C\" LIMIT $4",
-                &[&actor, &owner, &now, &limit],
+                &[&actor, &owner, &now, &limit, &include_stale],
             )?;
             if rows.len() > projects::LIMIT {
                 return Err(Error::Unavailable);
             }
             let now = u64::try_from(now).map_err(|_| Error::Unavailable)?;
-            let mut out: Vec<Held> = Vec::new();
+            let mut out = Vec::with_capacity(rows.len());
+            let mut previous = None;
             for row in &rows {
-                let name: String = row.try_get(0)?;
+                let name: &str = row.try_get(0)?;
                 let revision =
                     u64::try_from(row.try_get::<_, i64>(1)?).map_err(|_| Error::Unavailable)?;
-                let host: String = row.try_get(2)?;
-                let p: Policy = serde_json::from_str(&row.try_get::<_, String>(3)?)
-                    .map_err(|_| Error::Unavailable)?;
+                let host: &str = row.try_get(2)?;
+                let p: Policy =
+                    serde_json::from_str(row.try_get(3)?).map_err(|_| Error::Unavailable)?;
                 let expires_at =
                     u64::try_from(row.try_get::<_, i64>(4)?).map_err(|_| Error::Unavailable)?;
                 let whole: bool = row.try_get(5)?;
-                let (verb, by, state): (String, String, String) =
+                let (verb, by, state): (&str, &str, &str) =
                     (row.try_get(6)?, row.try_get(7)?, row.try_get(8)?);
-                let confirmed = match state.as_str() {
+                let confirmed = match state {
                     "ok" => true,
                     "dispatched" | "unconfirmed" => false,
                     _ => return Err(Error::Unavailable),
@@ -305,20 +362,21 @@ impl Writer {
                 if !whole
                     || p.issued_at > now
                     || expires_at <= now
-                    || bound(actor, owner, &name, revision, &host, hosts, expires_at, &p).is_none()
+                    || bound(actor, owner, name, revision, host, hosts, expires_at, &p).is_none()
                     || verb != "project-open"
                     || by != actor
-                    || out.last().is_some_and(|h| h.name >= name)
+                    || previous.is_some_and(|last| last >= name)
                 {
                     return Err(Error::Unavailable);
                 }
-                out.push(Held {
-                    name,
-                    revision,
-                    rules: p.rules,
-                    expires_at,
+                previous = Some(name);
+                let open = Open {
+                    key: row.try_get(10)?,
+                    host,
+                    policy: p,
                     confirmed,
-                });
+                };
+                out.push(map(tx, open)?);
             }
             Ok((now, out))
         };

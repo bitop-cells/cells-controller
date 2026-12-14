@@ -2,7 +2,7 @@
 //! against the isolated PostgreSQL ledger. A second `Writer` on its own
 //! session stands in for a restarted controller.
 use super::super::{Launch, Writer, claim, db_error, finish, tasks};
-use super::{Error, Held, held};
+use super::{Error, Held, StreamTarget, held};
 use cells_core::project::{
     Member, Project, ProjectChange,
     network::{Endpoint, Policy, Rule},
@@ -94,6 +94,13 @@ fn listed(w: &Writer) -> Option<Held> {
     assert!(all.len() <= 1);
     all.pop()
 }
+fn target(key: String, p: &Policy, current: bool) -> StreamTarget {
+    StreamTarget {
+        key,
+        policy: p.clone(),
+        current,
+    }
+}
 fn tamper(w: &Writer, sql: &str, open: &str) {
     w.0.lock().unwrap().execute(sql, &[&open]).unwrap();
 }
@@ -164,6 +171,7 @@ pub(super) fn hold_recovery(writer: &Writer) {
         HOST
     );
     let drift = set(1, vec![member("web", 1), member("db", 3)]);
+    let targets = |w: &Writer| w.stream_targets(RUNNER, OWNER).unwrap().1;
     assert_eq!(listed(writer), None);
 
     // A. The open commits its hold, then the reply and the controller are lost.
@@ -180,6 +188,10 @@ pub(super) fn hold_recovery(writer: &Writer) {
         confirmed: false,
     };
     assert_eq!(listed(&fresh), Some(lost));
+    assert_eq!(targets(&fresh), [target(key(1), &p, false)]);
+    assert!(fresh.stream_targets(OTHER, OWNER).unwrap().1.is_empty());
+    assert!(fresh.stream_targets(RUNNER, OTHER).unwrap().1.is_empty());
+    assert_eq!(fresh.stream_targets(OWNER, OWNER), Err(Error::Denied));
     assert!(fresh.connections(OTHER, OWNER).unwrap().1.is_empty());
     assert!(fresh.connections(RUNNER, "hc-else").unwrap().1.is_empty());
     assert_eq!(fresh.connections(OWNER, OWNER), Err(Error::Denied));
@@ -281,6 +293,7 @@ pub(super) fn hold_recovery(writer: &Writer) {
     writer.reserve_connection(&key(8), &p).unwrap();
     writer.finish_connection(&key(8), None, true).unwrap();
     assert!(listed(writer).unwrap().confirmed);
+    assert_eq!(targets(writer), [target(key(8), &p, true)]);
     // Malformed or misbound rows fail the whole read closed.
     let set_issued = |at: u64| {
         writer.0.lock().unwrap().execute(
@@ -290,6 +303,10 @@ pub(super) fn hold_recovery(writer: &Writer) {
     };
     set_issued(p.expires_at - 1);
     assert_eq!(writer.connections(RUNNER, OWNER), Err(Error::Unavailable));
+    assert_eq!(
+        writer.stream_targets(RUNNER, OWNER),
+        Err(Error::Unavailable)
+    );
     set_issued(p.issued_at);
     for (bad, undo) in [
         (
@@ -315,14 +332,57 @@ pub(super) fn hold_recovery(writer: &Writer) {
             Err(Error::Unavailable),
             "{bad}"
         );
+        assert_eq!(
+            writer.stream_targets(RUNNER, OWNER),
+            Err(Error::Unavailable),
+            "{bad}"
+        );
         tamper(writer, undo, &key(8));
     }
-    // A record whose project is not at its revision is not listed.
+    // The open key must itself be a valid request ID before it can be sent
+    // to a worker, even when the operation otherwise matches the grant.
+    tamper(
+        writer,
+        "INSERT INTO operations(request_id,verb,actor,state)
+         SELECT 'bad-open',verb,actor,state FROM operations WHERE request_id=$1",
+        &key(8),
+    );
+    let corrupt = "UPDATE project_connections SET request_id='bad-open' WHERE request_id=$1";
+    let repair = "UPDATE project_connections SET request_id=$1 WHERE request_id='bad-open'";
+    tamper(writer, corrupt, &key(8));
+    assert_eq!(
+        writer.stream_targets(RUNNER, OWNER),
+        Err(Error::Unavailable)
+    );
+    tamper(writer, repair, &key(8));
+    tamper(
+        writer,
+        "DELETE FROM operations WHERE request_id=$1",
+        "bad-open",
+    );
+
+    // Revision drift hides the receipt but leaves an unknown stream target.
     let bump = "UPDATE projects SET revision=revision+$1::text::bigint WHERE actor='hc-runner'";
     tamper(writer, bump, "1");
     assert_eq!(listed(writer), None);
+    assert_eq!(targets(writer), [target(key(8), &p, false)]);
     tamper(writer, bump, "-1");
     assert!(listed(writer).unwrap().confirmed);
+    assert_eq!(targets(writer), [target(key(8), &p, true)]);
+
+    // A moved assignment cannot supply counts for the original worker.
+    tamper(
+        writer,
+        "UPDATE assignments SET host='elsewhere' WHERE id=$1",
+        &cell(1),
+    );
+    assert_eq!(targets(writer), [target(key(8), &p, false)]);
+    tamper(
+        writer,
+        "UPDATE assignments SET host='hc-host' WHERE id=$1",
+        &cell(1),
+    );
+    assert_eq!(targets(writer), [target(key(8), &p, true)]);
     writer
         .0
         .lock()
@@ -336,6 +396,7 @@ pub(super) fn hold_recovery(writer: &Writer) {
     assert!(writer.connection_host(RUNNER, OWNER, &project).is_err());
     // Still discoverable after a member release, so it can be withdrawn.
     assert!(listed(writer).unwrap().confirmed);
+    assert_eq!(targets(writer), [target(key(8), &p, false)]);
     assert_eq!(
         writer.reserve_disconnect(&key(9), RUNNER, OWNER, NAME, 1),
         Ok((key(8), HOST.into()))
@@ -358,6 +419,7 @@ pub(super) fn hold_recovery(writer: &Writer) {
         .finish_connection(&key(11), Some(&open), true)
         .unwrap();
     assert_eq!(listed(writer), None);
+    assert!(targets(writer).is_empty());
     writer
         .change_project(RUNNER, OWNER, &key(10), &drift)
         .unwrap();
@@ -380,6 +442,8 @@ pub(super) fn hold_recovery(writer: &Writer) {
         let (at, all) = writer.connections(RUNNER, OWNER).unwrap();
         assert_eq!(all.len(), usize::from(at < p.expires_at), "at {at}");
         hidden_while_held |= all.is_empty() && is_held(writer);
+        let (at, streams) = writer.stream_targets(RUNNER, OWNER).unwrap();
+        assert_eq!(streams.len(), usize::from(at < p.expires_at), "at {at}");
         let before = writer.connection_time().unwrap();
         match writer.change_project(RUNNER, OWNER, &key(13), &after) {
             Err(Error::Conflict) => {
@@ -460,6 +524,7 @@ pub(super) fn relay_recovery(writer: &Writer, split: &Policy) {
         let (_, all) = w.connections(runner, owner).unwrap();
         all.into_iter().find(|h| h.name == name)
     };
+    let targets = |w: &Writer| w.stream_targets(runner, owner).unwrap().1;
     let receipt = |confirmed: bool| Held {
         name: name.into(),
         revision,
@@ -577,6 +642,7 @@ pub(super) fn relay_recovery(writer: &Writer, split: &Policy) {
         (String::new(), Some(hosts.clone()))
     );
     assert_eq!(one(&fresh), Some(receipt(false)));
+    assert_eq!(targets(&fresh), [target(key(1), &p, false)]);
     assert_eq!(fresh.reserve_relay(&key(1), &p), Err(Error::Recorded));
     assert_eq!(fresh.reserve_relay(&key(2), &p), Err(Error::Conflict));
     assert_eq!(state(&fresh, &key(2)), None);
@@ -686,6 +752,37 @@ pub(super) fn relay_recovery(writer: &Writer, split: &Policy) {
     writer.reserve_relay(&key(8), &p).unwrap();
     writer.finish_connection(&key(8), None, true).unwrap();
     assert_eq!(one(writer), Some(receipt(true)));
+    let before = count(writer);
+    assert_eq!(targets(writer), [target(key(8), &p, true)]);
+    assert_eq!(count(writer), before);
+
+    // The fixture's same-host admin project sorts before the earlier split
+    // open. An unconfirmed result stays visible alongside the current one.
+    let admin = writer
+        .projects(runner, owner)
+        .unwrap()
+        .into_iter()
+        .find(|project| project.name == "admin")
+        .unwrap();
+    let mut q = policy(&admin, p.issued_at, p.expires_at);
+    q.runner.clone_from(&p.runner);
+    q.owner.clone_from(&p.owner);
+    for e in &mut q.endpoints {
+        e.host.clone_from(&p.endpoints[0].host);
+    }
+    writer.reserve_connection(&key(15), &q).unwrap();
+    writer.finish_connection(&key(15), None, false).unwrap();
+    assert_eq!(
+        targets(writer),
+        [target(key(15), &q, false), target(key(8), &p, true)]
+    );
+    let (open, _) = writer
+        .reserve_disconnect(&key(16), runner, owner, &admin.name, admin.revision)
+        .unwrap();
+    writer
+        .finish_connection(&key(16), Some(&open), true)
+        .unwrap();
+
     writer
         .reserve_withdrawal(&key(9), runner, owner, name, revision)
         .unwrap();
@@ -697,6 +794,15 @@ pub(super) fn relay_recovery(writer: &Writer, split: &Policy) {
         p.expires_at
     );
     let local = &p.endpoints[0].host;
+    // A stale generation leaves a well-formed target with unknown status.
+    sql(
+        writer,
+        "UPDATE project_connections SET policy=jsonb_set(policy,'{endpoints,1,generation}','2')
+         WHERE request_id=$1",
+        &key(8),
+    );
+    assert_eq!(targets(writer), [target(key(8), &generation, false)]);
+    sql(writer, &good, &key(8));
     for bad in [
         format!("UPDATE project_connections SET hosts=ARRAY['{h1}','{h0}'] WHERE request_id=$1"),
         format!("UPDATE project_connections SET hosts=ARRAY['{h0}'] WHERE request_id=$1"),
@@ -724,6 +830,11 @@ pub(super) fn relay_recovery(writer: &Writer, split: &Policy) {
             "{bad}"
         );
         assert_eq!(
+            writer.stream_targets(runner, owner),
+            Err(Error::Unavailable),
+            "{bad}"
+        );
+        assert_eq!(
             writer.reserve_withdrawal(&key(10), runner, owner, name, revision),
             Err(Error::Unavailable),
             "{bad}"
@@ -743,6 +854,7 @@ pub(super) fn relay_recovery(writer: &Writer, split: &Policy) {
     }
     // A member released and another moved: the stored hosts still answer.
     sql(writer, release, &cell_b);
+    assert_eq!(targets(writer), [target(key(8), &p, false)]);
     sql(writer, moved, &cell_a);
     assert_eq!(writer.relay_policy_current(runner, owner, &p), Ok(false));
     assert!(writer.relay_hosts(runner, owner, &p.project).is_err());
@@ -777,6 +889,7 @@ pub(super) fn relay_recovery(writer: &Writer, split: &Policy) {
     assert_eq!(closed_by(writer, &key(8)), Some(key(11)));
     assert!(!split_held(writer));
     assert_eq!(one(writer), None);
+    assert!(targets(writer).is_empty());
     sql(writer, restore, &cell_b);
     let back = format!("UPDATE assignments SET host='{local}' WHERE id=$1");
     sql(writer, &back, &cell_a);

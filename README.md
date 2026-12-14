@@ -228,6 +228,22 @@ grant is live. It needs no current member or approval, so a grant held
 after a stop or release can still be found and withdrawn. Any malformed or
 misbound record fails the whole read.
 
+### Observe established streams
+
+A linked runner can call `GET /v1/compute/streams` without a body, key or
+query. The caller sees its own outstanding projects, rules and deadlines.
+Each rule has an `open` count of established TCP streams, including idle
+ones. A confirmed zero differs from an unknown count (`null`).
+
+The controller checks the grant and membership in a primary snapshot,
+sends at most one advisory batch per relevant idle link and waits up to
+1.5 seconds total. It rechecks the ledger, worker session and policy
+before projecting counts. Both halves of a split stream must agree and
+count once. Missing, stale or incompatible readings leave the entire
+project unknown. A runner that loses project network approval can still
+list receipts and withdraw, with no worker probes for counts. Use this
+read on demand. It shares idle link capacity with other advisory requests.
+
 ### Network project rollout and rollback
 
 Deploy workers and `cells-core` with project network support first, then

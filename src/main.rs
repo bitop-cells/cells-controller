@@ -27,6 +27,8 @@ struct Session {
     #[cfg(feature = "pg")]
     inventory: observations::Inventory,
     #[cfg(feature = "pg")]
+    stream_epoch: Arc<()>,
+    #[cfg(feature = "pg")]
     control: Option<cells_controller::relay::Control>,
     tx: SyncSender<Job>,
     waiting: bool,
@@ -308,6 +310,8 @@ impl Hub {
                     #[cfg(feature = "pg")]
                     inventory: Default::default(),
                     #[cfg(feature = "pg")]
+                    stream_epoch: Arc::new(()),
+                    #[cfg(feature = "pg")]
                     control,
                     tx,
                     waiting: false,
@@ -496,6 +500,8 @@ mod tests {
             #[cfg(feature = "pg")]
             inventory: Default::default(),
             #[cfg(feature = "pg")]
+            stream_epoch: Arc::new(()),
+            #[cfg(feature = "pg")]
             control: None,
             tx,
             waiting: false,
@@ -527,6 +533,8 @@ mod tests {
         let mut session = Session {
             #[cfg(feature = "pg")]
             inventory: Default::default(),
+            #[cfg(feature = "pg")]
+            stream_epoch: Arc::new(()),
             #[cfg(feature = "pg")]
             control: None,
             tx,

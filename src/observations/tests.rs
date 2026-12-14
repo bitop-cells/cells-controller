@@ -17,6 +17,7 @@ fn link(hub: &Hub, host: &str) -> mpsc::Receiver<Job> {
             waiting: true,
             control: None,
             inventory: Inventory::default(),
+            stream_epoch: Arc::new(()),
         },
     );
     rx

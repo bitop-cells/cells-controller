@@ -272,8 +272,10 @@ mod tests {
             // No readable ledger fails closed, never an empty listing.
             ("worker", PATH, None, "", 503),
         ] {
-            let status = send(actor, uri, header, body).await.unwrap().status();
-            assert_eq!(status, expected, "{actor} {uri} {header:?} {body}");
+            for uri in [uri.to_owned(), uri.replace(PATH, streams::PATH)] {
+                let status = send(actor, &uri, header, body).await.unwrap().status();
+                assert_eq!(status, expected, "{actor} {uri} {header:?} {body}");
+            }
         }
         let held = pg::connections::Held {
             name: "app".into(),

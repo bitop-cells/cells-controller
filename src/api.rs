@@ -4,6 +4,7 @@ mod connections;
 mod internet;
 mod project_launch;
 mod projects;
+mod streams;
 mod tasks;
 mod transfer;
 use super::*;
@@ -838,6 +839,9 @@ where
                 head.method.as_str(),
                 key.is_some(),
             );
+        }
+        if head.uri.path() == streams::PATH {
+            return streams::serve(&hub, &actor, &account, head.method.as_str(), key, &bytes);
         }
         if head.uri.path() == connections::PATH {
             return connections::serve(&hub, &actor, &account, head.method.as_str(), key, &bytes);

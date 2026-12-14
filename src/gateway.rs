@@ -38,6 +38,16 @@ pub(super) fn worker_lost(host: &str) {
     }
 }
 
+// A split receipt can outlive its in-memory binding after session loss.
+pub(super) fn installed(key: &str, policy: &Policy) -> bool {
+    enabled().as_deref() == Some(policy.runner.as_str())
+        && ACTIVE.lock().is_ok_and(|active| {
+            active
+                .get(key)
+                .is_some_and(|b| &b.policy == policy && b.grant.active())
+        })
+}
+
 pub(super) fn remove(key: &str) -> Result<(), Error> {
     if let Some(b) = ACTIVE.lock().map_err(|_| Error::Unavailable)?.remove(key) {
         b.grant.revoke();
