@@ -125,6 +125,10 @@ CREATE OR REPLACE TRIGGER launch_record BEFORE UPDATE OF network,launch_name
  ON operations FOR EACH ROW EXECUTE FUNCTION cells_launch_record();
 CREATE INDEX IF NOT EXISTS operations_restricted_launch ON operations(cell_id)
  WHERE network IN ('internet','inherited');
+-- RC26: a network project launch records 'project'. Its approval is distinct
+-- from internet; an inherited clone or an unknown assignment needs both.
+CREATE INDEX IF NOT EXISTS operations_project_launch ON operations(cell_id)
+ WHERE network IN ('project','inherited');
 -- Managed VM grouping only: a name for a set of one dedicated runner's own
 -- confirmed sandboxes, namespaced by that runner and its explicit compute
 -- owner. Retain revisions across deletion and recreation. Each
@@ -154,3 +158,17 @@ CREATE TABLE IF NOT EXISTS project_changes (
  UNIQUE(actor, owner, name, revision)
 );
 CREATE INDEX IF NOT EXISTS active_projects ON projects(actor,owner,name) WHERE retired_at IS NULL;
+
+-- A pending or ambiguous open holds its project until a confirmed close
+-- or bounded expiry. Never persist guest bytes or display rules in activity.
+CREATE TABLE IF NOT EXISTS project_connections (
+ request_id text PRIMARY KEY REFERENCES operations(request_id),
+ actor text NOT NULL, owner text NOT NULL, name text NOT NULL,
+ revision bigint NOT NULL CHECK (revision >= 1),
+ host text NOT NULL, policy jsonb NOT NULL,
+ expires_at timestamptz NOT NULL,
+ closed_by text UNIQUE REFERENCES operations(request_id),
+ FOREIGN KEY (actor, owner, name) REFERENCES projects(actor, owner, name)
+);
+CREATE INDEX IF NOT EXISTS project_connections_pending
+ ON project_connections(actor,owner,name,expires_at) WHERE closed_by IS NULL;

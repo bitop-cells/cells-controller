@@ -39,8 +39,8 @@ pub(super) fn identity(account: &Account, actor: &str) -> Answer {
                 me["compute_projects"] = json!(true);
             }
             // Advertise only the approval checked at launch, never a request.
-            if account.internet_runner() {
-                me["compute_network"] = json!(super::internet::NETWORK);
+            if let Some(network) = account.approved_network() {
+                me["compute_network"] = json!(network);
             }
             if let Some(g) = &account.grant {
                 me["task_worker"] = json!(true);

@@ -1,7 +1,9 @@
 //! PostgreSQL storage for the single-writer service. Connections use
 //! verified server names and the dedicated CNPG CA. No URI in argv or logs.
+pub mod connections;
 #[cfg(test)]
 mod network;
+pub mod project_network;
 pub mod projects;
 mod sandboxes;
 pub mod tasks;
@@ -17,20 +19,65 @@ use serde_json::{Value, json};
 use std::{fs, io, path::Path, time::Duration};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
-/// A Cell whose recorded launch may have internet: an explicit internet
-/// launch or a clone that inherited its snapshot's network. An unresolved
-/// launch (no Cell ID) matches the current assignment by its launch name.
-macro_rules! restricted_launch {
-    ($cell:literal) => {
+/// A Cell whose recorded launch used one of the listed networks. An
+/// unresolved launch (no Cell ID) matches the current assignment by its
+/// launch name.
+macro_rules! launch_network {
+    ($networks:literal, $cell:literal) => {
         concat!(
-            "EXISTS(SELECT FROM operations l WHERE l.network IN ('internet','inherited')
-              AND l.verb IN ('create','run','clone') AND (l.cell_id=",
+            "EXISTS(SELECT FROM operations l WHERE l.network IN (",
+            $networks,
+            ") AND l.verb IN ('create','run','clone') AND (l.cell_id=",
             $cell,
             " OR (l.cell_id IS NULL AND EXISTS(SELECT FROM assignments n WHERE n.id=",
             $cell,
             " AND n.name=l.launch_name))))"
         )
     };
+}
+/// A Cell whose recorded launch may have internet: an explicit internet
+/// launch or a clone that inherited its snapshot's network.
+macro_rules! restricted_launch {
+    ($cell:literal) => {
+        launch_network!("'internet','inherited'", $cell)
+    };
+}
+/// A Cell whose recorded launch may be on a network project: an explicit
+/// project launch or a clone that inherited its snapshot's network. An
+/// inherited clone matches both, so only the operator can resume it.
+macro_rules! project_launch {
+    ($cell:literal) => {
+        launch_network!("'project','inherited'", $cell)
+    };
+}
+
+/// The caller's current roster approvals for restricted launch networks.
+/// They are distinct: internet approval never reaches a project guest, and
+/// project approval never reaches an internet guest. Only the operator
+/// holds both.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Approval {
+    pub internet: bool,
+    pub project: bool,
+}
+impl Approval {
+    pub const NONE: Self = Self {
+        internet: false,
+        project: false,
+    };
+    pub const OPERATOR: Self = Self {
+        internet: true,
+        project: true,
+    };
+}
+/// The pre-RC26 flag: `true` is internet approval only, never project.
+impl From<bool> for Approval {
+    fn from(internet: bool) -> Self {
+        Self {
+            internet,
+            project: false,
+        }
+    }
 }
 
 fn db_error(_: postgres::Error) -> io::Error {
@@ -109,9 +156,10 @@ impl Writer {
         actor: &str,
         key: &str,
         command: &[&str],
-        networked: bool,
+        approval: impl Into<Approval>,
         send: impl FnOnce(&str, &[&str]) -> Result<Value, Value>,
     ) -> Result<Option<Value>, Value> {
+        let approval = approval.into();
         let [verb @ ("put" | "get"), reference, ..] = command else {
             return Ok(None);
         };
@@ -123,7 +171,8 @@ impl Writer {
         }
         let unavailable = || json!({"error":"ledger unavailable; verify outcome","request_id":key});
         // Check the writer session and resolve the assignment in one round trip.
-        // Without current approval, never reach a guest launched with internet.
+        // Without current approval, never reach a guest launched with internet
+        // or on a network project. Each approval covers only its own network.
         const DESTINATION: &str = concat!(
             "SELECT NOT pg_is_in_recovery(),
             (SELECT a.host FROM assignments a WHERE a.id=$1
@@ -132,11 +181,19 @@ impl Writer {
                AND o.actor=$2 AND o.released_at IS NULL))
               AND ($3 OR NOT ",
             restricted_launch!("a.id"),
+            ") AND ($4 OR NOT ",
+            project_launch!("a.id"),
             "))"
         );
         let host = {
             let mut db = self.0.lock().map_err(|_| unavailable())?;
-            let row = Self::primary(db.query_one(DESTINATION, &[&cid, &actor, &networked]).ok());
+            let row = Self::primary(
+                db.query_one(
+                    DESTINATION,
+                    &[&cid, &actor, &approval.internet, &approval.project],
+                )
+                .ok(),
+            );
             let Some(host) = row.get::<_, Option<String>>(1) else {
                 return Ok(None);
             };
@@ -255,17 +312,22 @@ impl Ledger {
     }
 }
 /// The caller's active ownership and whether starting or executing in the
-/// Cell needs internet approval. A Cell without an assignment is restricted:
-/// the router cannot reach it, and its launch cannot be established.
+/// Cell needs internet approval (`restricted`) or network project approval
+/// (`project`). A Cell without an assignment needs both, as does an
+/// inherited clone: the router cannot reach it or its launch network cannot
+/// be established, and no roster approval holds both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CellAccess {
     pub owns: bool,
     pub restricted: bool,
+    pub project: bool,
 }
 const ACCESS: &str = concat!(
     "SELECT EXISTS(SELECT FROM ownership WHERE actor=$1 AND cell_id=$2 AND released_at IS NULL),
      NOT EXISTS(SELECT FROM assignments WHERE id=$2) OR ",
-    restricted_launch!("$2")
+    restricted_launch!("$2"),
+    ", NOT EXISTS(SELECT FROM assignments WHERE id=$2) OR ",
+    project_launch!("$2")
 );
 fn cell_access(
     db: &mut impl postgres::GenericClient,
@@ -276,6 +338,7 @@ fn cell_access(
     Ok(CellAccess {
         owns: row.get(0),
         restricted: row.get(1),
+        project: row.get(2),
     })
 }
 /// One read in place of the former ownership check. No worker call.
@@ -349,8 +412,9 @@ struct Launch<'a> {
 impl<'a> Launch<'a> {
     /// The router dispatches only a launch core accepts; record any other
     /// value as invalid. Core refuses a duplicate flag, but record internet
-    /// if any pair asks for it. Placement filters never reach the worker, so
-    /// a clone with no other flags keeps its snapshot's network.
+    /// or project if any pair asks for it, and `inherited` (both approvals,
+    /// so operator only) if pairs ask for both. Placement filters never reach
+    /// the worker, so a clone with no other flags keeps its snapshot's network.
     fn of(command: &[&'a str]) -> Option<Self> {
         let (name, flags, clone) = match command {
             ["create" | "run", name, flags @ ..] => (*name, flags, false),
@@ -366,12 +430,18 @@ impl<'a> Launch<'a> {
             forwarded |= !placement;
             if let ["--network", value] = pair {
                 let value = match *value {
-                    v @ ("none" | "private" | "packages" | "internet") => v,
+                    v @ ("none" | "private" | "packages" | "internet" | "project") => v,
                     _ => "invalid",
                 };
-                if network != Some("internet") {
-                    network = Some(value);
-                }
+                let restricted = |n: &str| matches!(n, "internet" | "project" | "inherited");
+                network = match network {
+                    Some(prev) if restricted(prev) => Some(if restricted(value) && value != prev {
+                        "inherited"
+                    } else {
+                        prev
+                    }),
+                    _ => Some(value),
+                };
             }
         }
         let network = network.unwrap_or(if clone && !forwarded {
@@ -822,6 +892,8 @@ mod tests {
         sandboxes::test_sandboxes(&writer, &mut ledger);
         sandboxes::test_workspace(&writer, &mut ledger);
         network::test_launch_network(&writer);
+        network::test_project_launch_network(&writer);
         projects::test_projects(&writer, &mut ledger);
+        project_network::test_project_network(&writer, &mut ledger);
     }
 }

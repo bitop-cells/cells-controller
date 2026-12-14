@@ -117,6 +117,12 @@ pub fn choose<'a>(spec: &Launch, hosts: &'a [Host]) -> Option<&'a str> {
     spec.validate().ok()?;
     let cell = placement_spec(spec);
     let report = plan(&cell, hosts).ok()?;
+    // Keep consecutive project launches together while the first eligible
+    // worker has capacity. No caller-supplied host placement.
+    if spec.network == "project" {
+        let first = report.proposed_host?;
+        return hosts.iter().map(|h| h.id.as_str()).find(|h| *h == first);
+    }
     hosts
         .iter()
         .rev()
@@ -153,6 +159,8 @@ mod tests {
         assert_eq!(choose(&s, &hosts), Some("a"));
         hosts[0].available.vcpu = 1;
         assert_eq!(choose(&s, &hosts), Some("b"));
+        let private = Launch::parse("api", &["--image", "ubuntu", "--network", "project"]).unwrap();
+        assert_eq!(choose(&private, &hosts), Some("a"));
         hosts[1].accepting = false;
         hosts[0].available.memory_mib = 767;
         assert_eq!(choose(&s, &hosts), None);

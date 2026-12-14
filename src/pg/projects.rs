@@ -30,7 +30,7 @@ impl From<postgres::Error> for Error {
 type Result<T> = std::result::Result<T, Error>;
 
 /// Active projects of one namespace, members filtered to current inventory.
-fn list(
+pub(super) fn list(
     tx: &mut Transaction<'_>,
     actor: &str,
     owner: &str,
@@ -95,7 +95,7 @@ fn list(
 }
 
 /// A dedicated service runner acting for its explicit compute owner.
-fn namespace(actor: &str, owner: &str) -> Result<()> {
+pub(super) fn namespace(actor: &str, owner: &str) -> Result<()> {
     if !principal(actor)
         || !principal(owner)
         || actor == "operator"
@@ -243,6 +243,9 @@ impl Writer {
         Self::primary(db.query_one("SELECT NOT pg_is_in_recovery()", &[]).ok());
         let mut tx = db.transaction()?;
         record(&mut tx, actor, key, change.delete)?;
+        if super::connections::held(&mut tx, actor, owner, &change.name)? {
+            return Err(Error::Conflict);
+        }
         let cells =
             sandboxes::assigned_ids(&mut tx, actor, true).map_err(|_| Error::Unavailable)?;
         apply(&mut tx, actor, owner, change, revision, &cells)?;

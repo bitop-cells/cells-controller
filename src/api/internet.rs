@@ -17,10 +17,23 @@ pub(super) fn launch_allowed(
     spec: &Launch,
 ) -> bool {
     account.internet_runner()
-        && valid_hex(key)
+        && spec.network == NETWORK
+        && keyed_sandbox(key, name, start, request, spec)
+}
+
+/// The shape every restricted-network launch by a non-operator must have:
+/// immediate, Ubuntu, private AMD64, runner limits, named after its key.
+/// The caller checks the network and the matching approval.
+pub(super) fn keyed_sandbox(
+    key: &str,
+    name: &str,
+    start: bool,
+    request: &serde_json::Map<String, Value>,
+    spec: &Launch,
+) -> bool {
+    valid_hex(key)
         && name == format!("sandbox-{}", &key[..12])
         && start
-        && spec.network == NETWORK
         && spec.image == "ubuntu:24.04"
         && request.get("arch").is_none_or(|a| a == "amd64")
         && request.get("trust").is_none_or(|t| t == "private")
@@ -285,7 +298,11 @@ mod tests {
 
     #[test]
     fn restart_or_exec_of_a_restricted_guest_needs_current_approval() {
-        let cell = |owns, restricted| pg::CellAccess { owns, restricted };
+        let cell = |owns, restricted| pg::CellAccess {
+            owns,
+            restricted,
+            project: false,
+        };
         // (fleet, approved, guarded, owns, restricted) -> permitted
         for (fleet, approved, guarded, owns, restricted, ok) in [
             // Ordinary guests: unchanged ownership and fleet rights.

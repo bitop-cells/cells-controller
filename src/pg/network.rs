@@ -1,5 +1,5 @@
 //! Tests for the recorded launch network. The policy itself is in pg.rs.
-use super::{Launch, Writer, cell_access, claim, finish};
+use super::{Approval, Launch, Writer, cell_access, claim, finish};
 use serde_json::json;
 
 #[test]
@@ -81,6 +81,11 @@ fn launch(
 fn access(db: &mut postgres::Client, actor: &str, id: &str) -> (bool, bool) {
     let a = cell_access(db, actor, id).unwrap();
     (a.owns, a.restricted)
+}
+
+fn project(db: &mut postgres::Client, actor: &str, id: &str) -> (bool, bool, bool) {
+    let a = cell_access(db, actor, id).unwrap();
+    (a.owns, a.restricted, a.project)
 }
 
 fn recorded(db: &mut postgres::Client, k: &str) -> (Option<String>, Option<String>) {
@@ -241,4 +246,201 @@ pub(super) fn test_launch_network(writer: &Writer) {
         Ok(json!({"id":legacy}))
     });
     assert!(plain.unwrap().is_some());
+}
+
+#[test]
+fn project_launch_record_is_distinct_from_internet() {
+    let of = |c: &[&'static str]| Launch::of(c).map(|l| l.network);
+    assert_eq!(
+        of(&["run", "x", "--network", "project", "--image", "ubuntu"]),
+        Some("project")
+    );
+    assert_eq!(
+        of(&["clone", "snap", "x", "--network", "project"]),
+        Some("project")
+    );
+    assert_eq!(of(&["run", "x", "--network", "Project"]), Some("invalid"));
+    // A later pair never hides a restricted request.
+    assert_eq!(
+        of(&["run", "x", "--network", "project", "--network", "none"]),
+        Some("project")
+    );
+    assert_eq!(
+        of(&["run", "x", "--network", "project", "--network", "project"]),
+        Some("project")
+    );
+    // Conflicting restricted requests need both approvals: operator only.
+    for c in [
+        &["run", "x", "--network", "internet", "--network", "project"][..],
+        &["run", "x", "--network", "project", "--network", "internet"],
+        &[
+            "run",
+            "x",
+            "--network",
+            "project",
+            "--network",
+            "none",
+            "--network",
+            "internet",
+        ],
+    ] {
+        assert_eq!(of(c), Some("inherited"), "{c:?}");
+    }
+}
+
+pub(super) fn test_project_launch_network(writer: &Writer) {
+    // Distinct from every other fixture in the shared isolated ledger.
+    let cell = |c: char| format!("c-{:08x}{}", 0x9a0c_0000 + c as u32, "0".repeat(24));
+    let key = |c: char| format!("{:08x}{}", 0x9a00_0000 + c as u32, "0".repeat(24));
+    let (proj, net, lost, cloned, legacy) = (cell('b'), cell('c'), cell('d'), cell('e'), cell('f'));
+    let (k1, k2, k3) = (key('b'), key('c'), key('d'));
+    let name = |k: &str| format!("sandbox-{}", &k[..12]);
+    let (n1, n2, n3) = (name(&k1), name(&k2), name(&k3));
+    let mut guard = writer.0.lock().unwrap();
+    let db = &mut *guard;
+    let flags = |n: &'static str| ["--network", n, "--image", "ubuntu"];
+    let p = flags("project");
+    let i = flags("internet");
+    launch(
+        db,
+        "projrunner",
+        &k1,
+        &["run", n1.as_str(), p[0], p[1], p[2], p[3]],
+        Some(&proj),
+        true,
+    );
+    launch(
+        db,
+        "projrunner",
+        &k2,
+        &["run", n2.as_str(), i[0], i[1], i[2], i[3]],
+        Some(&net),
+        true,
+    );
+    // An ambiguous project launch whose Cell appears later through reconciliation.
+    launch(
+        db,
+        "projrunner",
+        &k3,
+        &["run", n3.as_str(), p[0], p[1], p[2], p[3]],
+        None,
+        false,
+    );
+    db.execute(
+        "INSERT INTO assignments(name,host,id) VALUES ($1,'worker',$2)",
+        &[&n3, &lost],
+    )
+    .unwrap();
+    launch(
+        db,
+        "operator",
+        &key('e'),
+        &["clone", "snap", "pcopy"],
+        Some(&cloned),
+        true,
+    );
+    claim(db, &key('f'), "projrunner", 8, "run", None, None, None).unwrap();
+    db.execute(
+        "INSERT INTO assignments(name,host,id) VALUES ('plegacy','worker',$1)",
+        &[&legacy],
+    )
+    .unwrap();
+    finish(
+        db,
+        &key('f'),
+        Some("worker"),
+        Some(&legacy),
+        "ok",
+        false,
+        None,
+    )
+    .unwrap();
+
+    // (owns, internet approval needed, project approval needed)
+    assert_eq!(project(db, "projrunner", &proj), (true, false, true));
+    assert_eq!(project(db, "manager", &proj), (false, false, true));
+    assert_eq!(project(db, "projrunner", &net), (true, true, false));
+    assert_eq!(project(db, "projrunner", &lost), (false, false, true));
+    assert_eq!(project(db, "manager", &cloned), (false, true, true));
+    assert_eq!(project(db, "projrunner", &legacy), (true, false, false));
+    assert_eq!(project(db, "projrunner", &cell('a')), (false, true, true));
+    // The internet view of a project guest is unchanged: not restricted.
+    assert_eq!(access(db, "projrunner", &proj), (true, false));
+    assert_eq!(
+        recorded(db, &k1),
+        (Some("project".into()), Some(n1.clone()))
+    );
+    assert_eq!(
+        recorded(db, &k3),
+        (Some("project".into()), Some(n3.clone()))
+    );
+    // The record never changes after intent, in either direction.
+    for (sql, k) in [
+        (
+            "UPDATE operations SET network='internet' WHERE request_id=$1",
+            &k1,
+        ),
+        (
+            "UPDATE operations SET network='none' WHERE request_id=$1",
+            &k1,
+        ),
+        (
+            "UPDATE operations SET network=NULL WHERE request_id=$1",
+            &k3,
+        ),
+        (
+            "UPDATE operations SET network='project' WHERE request_id=$1",
+            &k2,
+        ),
+        (
+            "UPDATE operations SET launch_name='other' WHERE request_id=$1",
+            &k3,
+        ),
+    ] {
+        assert!(db.execute(sql, &[k]).is_err(), "{sql}");
+    }
+    drop(guard);
+
+    // Transfers need the approval matching the recorded launch, never the other.
+    let get = |cid: &str| {
+        let reference = format!("{cid}@1");
+        move |writer: &Writer, k: &str, approval: Approval, ok: bool| {
+            let cmd = ["get", reference.as_str(), "report.txt", "0"];
+            let result = writer.transfer("projrunner", k, &cmd, approval, |host, _| {
+                assert!(ok, "{reference} {approval:?}");
+                assert_eq!(host, "worker");
+                Ok(json!({"id":reference.split('@').next().unwrap()}))
+            });
+            assert_eq!(result.unwrap().is_some(), ok, "{reference} {approval:?}");
+        }
+    };
+    let project_only = Approval {
+        internet: false,
+        project: true,
+    };
+    let n = std::cell::Cell::new(0x10u32);
+    let fresh = || {
+        n.set(n.get() + 1);
+        format!("9a0f{:04x}{}", n.get(), "0".repeat(24))
+    };
+    let p = get(&proj);
+    p(writer, &fresh(), Approval::NONE, false);
+    p(writer, &fresh(), Approval::from(true), false);
+    p(writer, &fresh(), project_only, true);
+    let i = get(&net);
+    i(writer, &fresh(), project_only, false);
+    i(writer, &fresh(), Approval::from(true), true);
+    let l = get(&legacy);
+    l(writer, &fresh(), Approval::NONE, true);
+    // An inherited clone needs both approvals, which only the operator holds.
+    let reference = format!("{cloned}@1");
+    let cmd = ["get", reference.as_str(), "report.txt", "0"];
+    for approval in [Approval::from(true), project_only] {
+        let r = writer.transfer("operator", &fresh(), &cmd, approval, |_, _| panic!());
+        assert_eq!(r.unwrap(), None);
+    }
+    let r = writer.transfer("operator", &fresh(), &cmd, Approval::OPERATOR, |_, _| {
+        Ok(json!({"id":cloned}))
+    });
+    assert!(r.unwrap().is_some());
 }

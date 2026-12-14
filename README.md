@@ -111,8 +111,10 @@ intent is recorded. Preview stays offline.
 The ledger records each launch's network and name with its intent, before
 dispatch, and a trigger keeps them immutable. A clone with no worker flags
 records `inherited`. `POST /v1/cells/{id}/start` and `exec` and file
-transfers then require current approval when the Cell's launch was
-`internet` or `inherited` or its assignment is unknown. A manager cannot
+transfers then require current internet approval when the Cell's launch
+was `internet`. From RC26 an `inherited` launch or an unknown assignment
+needs both internet and project approval, which only the operator holds
+(see below). A manager cannot
 restart such a guest. A runner whose approval is withdrawn keeps stop,
 delete and status only. The check shares the existing ownership read (one
 for a manager's start) and calls no worker. The operator is unrestricted.
@@ -130,6 +132,64 @@ and restart. Existing guests stay but only the operator can start them or
 use them. Delete them to stop their network use. Delete every internet guest
 before starting an older controller, worker or MCP client. An older controller ignores the record
 and lets a manager restart them, and it rejects a roster with this field.
+
+## Network project sandboxes (RC26)
+
+A linked dedicated runner may instead carry `"compute_network": "project"`.
+The field holds one exact string, so a runner is approved for internet or
+for a network project, never both, and neither approval implies the other.
+Any other value fails the roster at load and in `deploy/schedule.py`.
+`GET /v1/me` reports the roster value as written, `"internet"` or
+`"project"`, and only for such a runner.
+
+`POST /v1/cells` accepts `"network": "project"` only from a project runner
+or the operator, with the internet launch shape: immediate, Ubuntu 24.04,
+private AMD64, normal runner bounds and TTL, and named `sandbox-` plus the
+first 12 hex digits of its `Idempotency-Key`. Internet runners, managers,
+task and project-grant runners and unmapped runners get 403 before any
+intent is recorded. Preview stays offline. Core keeps the profile separate:
+no internet, TAP or proxy.
+
+The ledger records `project` with the intent; the trigger keeps it immutable.
+`start`, `exec` and file transfers need project approval for a `project`
+launch (resolved or unresolved by launch name), internet approval for an
+`internet` launch, and both, so operator only, for an `inherited` clone or
+an unknown assignment. Conflicting restricted flags record `inherited`.
+Managers cannot restart these guests. A runner whose approval is withdrawn
+or changed keeps status, stop and delete only. The operator is unrestricted.
+
+Project launches prefer the first eligible worker reporting its own
+authenticated alias as `project_host`. Leave the worker opt-in file absent
+until the matching supervisor and guest are verified. The existing roster
+does not grant this profile.
+
+`POST /v1/compute/connections` accepts only a project name, revision,
+seconds and an array of directed TCP rules. Each group must fit on one
+worker. An immutable launch record, current assignment, ownership and
+current worker observation are required for every member. The controller
+commits a private policy receipt before sending a fixed command on the
+existing worker link. A pending or ambiguous grant blocks membership
+changes until withdrawal or expiry plus a five-second margin. A controller
+restart does not renew it. No retries are automatic. A zero-second request
+with no rules withdraws the whole grant. The caller must use a fresh key.
+For an urgent cutoff remove the worker opt-in file or stop a member.
+Withdrawing only a runner approval leaves existing grants until cutoff or
+expiry.
+
+### Network project rollout and rollback
+
+Deploy workers and `cells-core` with project network support first, then
+this controller with the existing roster so the `operations_project_launch`
+index exists. Inherited clones and Cells without an assignment become
+operator-only for start, exec and transfers on this upgrade; check none are
+in use by an internet runner first. Add `"compute_network": "project"` to one
+linked runner, restart, and check `/v1/me` for it, an internet runner and an
+unmapped runner. Switching a runner between `internet` and `project` leaves
+its existing guests usable only by the operator until deleted. To withdraw,
+remove the field and restart, then delete project guests. Delete every
+project guest before starting an older controller: it ignores the
+`project` record, lets a manager restart them, and rejects a roster with
+this value.
 
 ## Offline tooling
 

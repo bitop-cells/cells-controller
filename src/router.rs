@@ -38,8 +38,12 @@ fn target(v: &Value) -> std::result::Result<Host, Constraint> {
         available: serde_json::from_value(v["available"].clone()).map_err(|_| missing)?,
     })
 }
-fn targets(views: &[Value]) -> Vec<Host> {
-    views.iter().filter_map(|v| target(v).ok()).collect()
+fn targets(views: &[Value], project: bool) -> Vec<Host> {
+    views
+        .iter()
+        .filter(|v| !project || (v["project_host"].is_string() && v["project_host"] == v["host"]))
+        .filter_map(|v| target(v).ok())
+        .collect()
 }
 fn inventory(c: &mut Controller, host: &str, response: Value) -> Result<Vec<Value>> {
     let mut items = response
@@ -216,7 +220,10 @@ impl Router<'_> {
                     }
                 }
                 let views = self.inspect(&selected);
-                let candidates = targets(&views);
+                let candidates = targets(
+                    &views,
+                    spec.as_ref().is_some_and(|s| s.network == "project"),
+                );
                 let destination = if let Some(spec) = spec {
                     choose(&spec, &candidates)
                         .ok_or_else(|| json!({"error":"no_eligible_hosts","hosts":views}))?
@@ -343,4 +350,16 @@ mod preview_tests {
             json!({"decision":"unknown","reasons":["inventory_unavailable","insufficient_memory"]})
         );
     }
+}
+
+#[test]
+fn project_placement_requires_an_approved_host() {
+    let view = json!({"host":"worker","accepting":true,"available":cells_core::compute::POOL,"supports":["microvm"]});
+    let mut wrong = view.clone();
+    wrong["project_host"] = json!("other");
+    let mut ok = view.clone();
+    ok["project_host"] = json!("worker");
+    let hosts = [view, wrong, ok];
+    assert_eq!(targets(&hosts, false).len(), 3);
+    assert_eq!(targets(&hosts, true).len(), 1);
 }

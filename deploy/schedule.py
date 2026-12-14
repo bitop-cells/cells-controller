@@ -73,9 +73,11 @@ def main():
                 and ("compute_owner" not in rule
                      or (isinstance(rule["compute_owner"], str)
                          and rule["role"] == "runner" and rule["kind"] == "service"))
-                # Internet is an explicit opt-in for a member-linked dedicated runner.
+                # Internet or a network project (RC26) is one explicit, exclusive
+                # opt-in for a member-linked dedicated runner.
                 and ("compute_network" not in rule
-                     or (rule["compute_network"] == "internet" and type(rule["compute_network"]) is str
+                     or (type(rule["compute_network"]) is str
+                         and rule["compute_network"] in ("internet", "project")
                          and "compute_owner" in rule)),
                 "invalid API account")
     for name, rule in accounts.items():

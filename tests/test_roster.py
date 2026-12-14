@@ -81,6 +81,28 @@ class RosterTest(unittest.TestCase):
                 ({"alice": {"role": "member", "kind": "user", "quota": 0},
                   "agent": {"role": "runner", "kind": "user", "quota": 1, "compute_owner": "alice",
                             "compute_network": "internet"}}, False),
+                # RC26 network project: the same explicit, exclusive opt-in.
+                ({"alice": {"role": "member", "kind": "user", "quota": 0},
+                  "agent": {"role": "runner", "kind": "service", "quota": 2, "compute_owner": "alice",
+                            "compute_network": "project"}}, True),
+                ({"alice": {"role": "member", "kind": "user", "quota": 0},
+                  "net": {"role": "runner", "kind": "service", "quota": 2, "compute_owner": "alice",
+                          "compute_network": "internet"},
+                  "proj": {"role": "runner", "kind": "service", "quota": 2, "compute_owner": "alice",
+                           "compute_network": "project"}}, True),
+                ({"alice": {"role": "member", "kind": "user", "quota": 0},
+                  "agent": {"role": "runner", "kind": "service", "quota": 2,
+                            "compute_network": "project"}}, False),
+                *[({"alice": {"role": "member", "kind": "user", "quota": 0},
+                    "agent": {"role": "runner", "kind": "service", "quota": 2, "compute_owner": "alice",
+                              "compute_network": bad}}, False)
+                  for bad in ["Project", "PROJECT", " project", "internet,project", "both",
+                              ["project"], ["internet", "project"], {"project": True}]],
+                ({"alice": {"role": "member", "kind": "user", "quota": 0, "compute_network": "project"}}, False),
+                ({"mgr": {"role": "manager", "kind": "user", "quota": 2, "compute_network": "project"}}, False),
+                ({"alice": {"role": "member", "kind": "user", "quota": 0},
+                  "agent": {"role": "runner", "kind": "user", "quota": 1, "compute_owner": "alice",
+                            "compute_network": "project"}}, False),
             ]):
                 folder = f"owner-{index}"
                 (base/"accounts.json").write_text(json.dumps(accounts))

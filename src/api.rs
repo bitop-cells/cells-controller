@@ -1,6 +1,8 @@
 //! Private HTTPS adapter. Roles come from pinned certificates, never headers.
 //! No endpoint accepts arbitrary argv. Each connection serves a single request.
+mod connections;
 mod internet;
+mod project_launch;
 mod projects;
 mod tasks;
 mod transfer;
@@ -44,8 +46,9 @@ struct Account {
     quota: u16,
     #[serde(default, deserialize_with = "optional_string")]
     compute_owner: Option<String>,
-    /// Optional, only "internet", only with an explicit compute_owner.
-    /// Absent keeps the offline dedicated runner unchanged.
+    /// Optional, exactly one of "internet" or "project", only with an
+    /// explicit compute_owner. Absent keeps the offline dedicated runner
+    /// unchanged. The two approvals are distinct and never combine.
     #[serde(default, deserialize_with = "optional_string")]
     compute_network: Option<String>,
     #[serde(skip)]
@@ -63,7 +66,7 @@ impl Account {
             && self
                 .compute_network
                 .as_deref()
-                .is_none_or(|n| n == internet::NETWORK && self.compute_owner.is_some())
+                .is_none_or(|n| approved_network(n) && self.compute_owner.is_some())
             && match self.role {
                 Role::Member => self.kind == "user" && self.quota == 0,
                 Role::Submitter => self.kind == "service" && self.quota == 0,
@@ -104,6 +107,10 @@ impl Role {
     }
 }
 type Roster = BTreeMap<String, Account>;
+/// The only roster values of `compute_network`. Exact, case-sensitive.
+fn approved_network(n: &str) -> bool {
+    n == internet::NETWORK || n == project_launch::NETWORK
+}
 fn validate_compute_owners(map: &Roster) -> io::Result<()> {
     for (name, acct) in map {
         let Some(owner) = acct.compute_owner.as_deref() else {
@@ -116,7 +123,7 @@ fn validate_compute_owners(map: &Roster) -> io::Result<()> {
             || acct
                 .compute_network
                 .as_deref()
-                .is_some_and(|n| n != internet::NETWORK)
+                .is_some_and(|n| !approved_network(n))
             || !cells_core::compute::label(owner)
             || owner == name
             || !map.get(owner).is_some_and(Account::member)
@@ -327,6 +334,11 @@ fn authorize_launch(
         if !admin && !internet::launch_allowed(account, key, name, start, obj, spec) {
             return Err(denied());
         }
+    } else if spec.network == project_launch::NETWORK {
+        // A separate approval with the same shape. Internet approval never applies.
+        if !admin && !project_launch::launch_allowed(account, key, name, start, obj, spec) {
+            return Err(denied());
+        }
     } else if account.role == Role::Runner && !runner_allowed(spec) {
         let (Some(g), Some(writer)) = (&account.grant, &hub.writer) else {
             return Err(denied());
@@ -502,8 +514,12 @@ fn route(
                 };
             }
             // The writer enforces active ownership and resolves the host together.
-            let networked = admin || account.internet_runner();
-            return match writer.transfer(actor, key, &args, networked, |host, cmd| {
+            let approval = if admin {
+                pg::Approval::OPERATOR
+            } else {
+                account.approval()
+            };
+            return match writer.transfer(actor, key, &args, approval, |host, cmd| {
                 if !hub.hosts.iter().any(|h| h == host) {
                     return Err(missing(host));
                 }
@@ -514,12 +530,13 @@ fn route(
                 Err(e) => outcome(Err(e)),
             };
         }
-        // A start or exec can resume use of an internet guest. Check its
-        // recorded launch network together with ownership in one ledger read.
+        // A start or exec can resume use of an internet or network project
+        // guest. Check its recorded launch network together with ownership in
+        // one ledger read.
         let guarded = matches!((method, rest), ("POST", ["start" | "exec"]));
         if !admin && (!fleet || guarded) {
             match pg::access(&dir, actor, id) {
-                Ok(a) if internet::permits(fleet, account.internet_runner(), guarded, a) => (),
+                Ok(a) if project_launch::permits(fleet, account.approval(), guarded, a) => (),
                 Ok(_) => return denied(),
                 Err(_) => return failed(),
             }
@@ -605,6 +622,40 @@ impl Account {
                 .as_deref()
                 .is_some_and(|o| cells_core::compute::label(o) && o != "operator")
             && self.dedicated_runner()
+    }
+
+    /// An explicitly member-linked dedicated runner approved for a network
+    /// project. Exclusive with internet_runner: the roster holds one string.
+    fn project_runner(&self) -> bool {
+        self.compute_network.as_deref() == Some(project_launch::NETWORK)
+            && self
+                .compute_owner
+                .as_deref()
+                .is_some_and(|o| cells_core::compute::label(o) && o != "operator")
+            && self.dedicated_runner()
+    }
+
+    /// Current roster approvals, read from the account, never from a request.
+    fn approval(&self) -> pg::Approval {
+        pg::Approval {
+            internet: self.internet_runner(),
+            project: self.project_runner(),
+        }
+    }
+
+    /// The approved network to advertise, exactly as the roster states it.
+    fn approved_network(&self) -> Option<&'static str> {
+        match self.approval() {
+            pg::Approval {
+                internet: true,
+                project: false,
+            } => Some(internet::NETWORK),
+            pg::Approval {
+                internet: false,
+                project: true,
+            } => Some(project_launch::NETWORK),
+            _ => None,
+        }
     }
 }
 
@@ -782,6 +833,9 @@ where
                 head.method.as_str(),
                 key.is_some(),
             );
+        }
+        if head.uri.path() == connections::PATH {
+            return connections::serve(&hub, &actor, &account, head.method.as_str(), key, &bytes);
         }
         if head.uri.path() == projects::PATH {
             // Decode from bytes, not the generic JSON map, to reject duplicate keys.
