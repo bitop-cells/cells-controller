@@ -1,6 +1,7 @@
 //! Private HTTPS adapter. Roles come from pinned certificates, never headers.
 //! No endpoint accepts arbitrary argv. Each connection serves a single request.
 mod internet;
+mod projects;
 mod tasks;
 mod transfer;
 use super::*;
@@ -782,6 +783,10 @@ where
                 key.is_some(),
             );
         }
+        if head.uri.path() == projects::PATH {
+            // Decode from bytes, not the generic JSON map, to reject duplicate keys.
+            return projects::serve(&hub, &actor, &account, head.method.as_str(), key, &bytes);
+        }
         if head.uri.path() == "/v1/sandboxes" {
             return sandboxes(
                 &hub,
@@ -951,7 +956,7 @@ mod tests {
             );
         }
     }
-    fn isolated_hub() -> Hub {
+    pub(super) fn isolated_hub() -> Hub {
         Hub {
             hosts: vec![],
             sessions: Default::default(),

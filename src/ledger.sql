@@ -125,3 +125,32 @@ CREATE OR REPLACE TRIGGER launch_record BEFORE UPDATE OF network,launch_name
  ON operations FOR EACH ROW EXECUTE FUNCTION cells_launch_record();
 CREATE INDEX IF NOT EXISTS operations_restricted_launch ON operations(cell_id)
  WHERE network IN ('internet','inherited');
+-- Managed VM grouping only: a name for a set of one dedicated runner's own
+-- confirmed sandboxes, namespaced by that runner and its explicit compute
+-- owner. Retain revisions across deletion and recreation. Each
+-- change is audited by one ordinary operations row (project-set/delete).
+CREATE TABLE IF NOT EXISTS projects (
+ actor text NOT NULL, owner text NOT NULL, name text NOT NULL,
+ revision bigint NOT NULL CHECK (revision >= 1),
+ retired_at timestamptz,
+ updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ PRIMARY KEY (actor, owner, name)
+);
+-- A Cell belongs to at most one project. Reads drop a member whose Cell is
+-- no longer the runner's assigned confirmed sandbox.
+CREATE TABLE IF NOT EXISTS project_members (
+ actor text NOT NULL, owner text NOT NULL, project text NOT NULL,
+ member text NOT NULL, cell_id text NOT NULL UNIQUE,
+ PRIMARY KEY (actor, owner, project, member),
+ FOREIGN KEY (actor, owner, project) REFERENCES projects(actor, owner, name)
+);
+
+-- Keep project details off fleet activity while retaining a revision receipt.
+CREATE TABLE IF NOT EXISTS project_changes (
+ request_id text PRIMARY KEY REFERENCES operations(request_id),
+ actor text NOT NULL, owner text NOT NULL, name text NOT NULL,
+ revision bigint NOT NULL CHECK (revision >= 1),
+ FOREIGN KEY (actor, owner, name) REFERENCES projects(actor, owner, name),
+ UNIQUE(actor, owner, name, revision)
+);
+CREATE INDEX IF NOT EXISTS active_projects ON projects(actor,owner,name) WHERE retired_at IS NULL;

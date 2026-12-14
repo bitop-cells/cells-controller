@@ -35,6 +35,9 @@ pub(super) fn identity(account: &Account, actor: &str) -> Answer {
         Role::Member => me["task_owner"] = json!(actor),
         Role::Runner => {
             me["file_transfer"] = json!("chunks-v1");
+            if account.project_owner(actor).is_some() {
+                me["compute_projects"] = json!(true);
+            }
             // Advertise only the approval checked at launch, never a request.
             if account.internet_runner() {
                 me["compute_network"] = json!(super::internet::NETWORK);

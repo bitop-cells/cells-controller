@@ -73,6 +73,25 @@ content are never returned. More than 32 agents, more than 8 listed cells on
 any runner, or any malformed or ambiguous row fails with 503 rather than a
 partial view. The controller calls no worker and writes no ledger row.
 
+## Compute groups
+
+Deploy the additive ledger schema and controller before enabling the new
+client. A dedicated runner with `compute_owner` can read and replace its
+own groupings through `/v1/compute/projects`. No new route on the portal,
+worker revision, roster field or task grant is required. Reads and edits
+share the assignment check used by `/v1/sandboxes`. Edits hold the
+assignment and ownership rows until the operation and membership commit.
+After a lost response, read the inventory before deciding on another edit.
+
+Before reassigning a runner, clear its project memberships and release
+its Cells. A new owner cannot inspect the old namespace or claim its
+members. Restoring the original mapping restores visibility of its groups.
+Only eight projects may be active at a time. Deleting a group frees its
+slot. Reusing its name continues the revision counter. Each operation
+has a private receipt in `project_changes` with owner, name and revision.
+Roll back the MCP before the controller. Leave the three additional
+tables and audit history intact.
+
 ## Internet sandboxes
 
 A dedicated service runner with an explicit `compute_owner` may also carry

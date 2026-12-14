@@ -2,6 +2,7 @@
 //! verified server names and the dedicated CNPG CA. No URI in argv or logs.
 #[cfg(test)]
 mod network;
+pub mod projects;
 mod sandboxes;
 pub mod tasks;
 mod upload;
@@ -821,5 +822,6 @@ mod tests {
         sandboxes::test_sandboxes(&writer, &mut ledger);
         sandboxes::test_workspace(&writer, &mut ledger);
         network::test_launch_network(&writer);
+        projects::test_projects(&writer, &mut ledger);
     }
 }

@@ -69,7 +69,11 @@ const OWNED: &str = "SELECT o.actor,a.id,a.name,p.request_id,
         AND a.name='sandbox-' || left(p.request_id,12)
     ORDER BY o.actor COLLATE \"C\", a.id COLLATE \"C\" LIMIT $2";
 
-fn query_owned(tx: &mut Transaction<'_>, actors: &[&str]) -> Result<Vec<OwnedCell>, Error> {
+fn query_owned(
+    tx: &mut Transaction<'_>,
+    actors: &[&str],
+    lock: bool,
+) -> Result<Vec<OwnedCell>, Error> {
     if actors.is_empty() {
         return Ok(Vec::new());
     }
@@ -79,7 +83,16 @@ fn query_owned(tx: &mut Transaction<'_>, actors: &[&str]) -> Result<Vec<OwnedCel
     let max_rows = actors.len().checked_mul(LIMIT).ok_or(Error::Unavailable)?;
     let query_limit = i64::try_from(max_rows.checked_add(1).ok_or(Error::Unavailable)?)
         .map_err(|_| Error::Unavailable)?;
-    let rows = tx.query(OWNED, &[&actors, &query_limit])?;
+    // On project edits, keep assignments and their ownership stable until commit.
+    // If observation holds a row, abort the edit instead of waiting under the writer lock.
+    let rows = if lock {
+        tx.query(
+            &format!("{OWNED} FOR SHARE OF a, o NOWAIT"),
+            &[&actors, &query_limit],
+        )?
+    } else {
+        tx.query(OWNED, &[&actors, &query_limit])?
+    };
     if rows.len() > max_rows {
         return Err(Error::Unavailable);
     }
@@ -120,12 +133,23 @@ fn query_owned(tx: &mut Transaction<'_>, actors: &[&str]) -> Result<Vec<OwnedCel
     Ok(cells)
 }
 
+pub(super) fn assigned_ids(
+    tx: &mut Transaction<'_>,
+    actor: &str,
+    lock: bool,
+) -> Result<BTreeSet<String>, Error> {
+    Ok(query_owned(tx, &[actor], lock)?
+        .into_iter()
+        .map(|c| c.id)
+        .collect())
+}
+
 impl Writer {
     /// The caller has already established a dedicated service runner. The
     /// result is complete or the call fails.
     pub fn sandboxes(&self, actor: &str) -> Result<Value, Error> {
         self.1.snapshot(|tx| {
-            let cells = query_owned(tx, &[actor])?
+            let cells = query_owned(tx, &[actor], false)?
                 .into_iter()
                 .map(|c| json!({"id":c.id,"name":c.name,"request_id":c.request_id}))
                 .collect::<Vec<_>>();
@@ -176,7 +200,7 @@ impl Writer {
                         return Err(Error::Unavailable);
                     }
                 }
-                for cell in query_owned(tx, &names)? {
+                for cell in query_owned(tx, &names, false)? {
                     by_actor.entry(cell.actor).or_default().push(WorkspaceCell {
                         id: cell.id,
                         name: cell.name,
