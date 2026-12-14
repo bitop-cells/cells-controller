@@ -131,7 +131,18 @@ impl Hub {
     fn send(&self, alias: &str, args: &[&str]) -> Reply {
         self.dispatch(alias, args, false)
     }
-    fn dispatch(&self, alias: &str, args: &[&str], advisory: bool) -> Reply {
+    #[cfg(feature = "pg")]
+    fn idle(&self, host: &str) -> bool {
+        self.sessions
+            .lock()
+            .is_ok_and(|sessions| sessions.get(host).is_some_and(|s| s.waiting))
+    }
+    fn dispatch(&self, alias: &str, args: &[&str], bounded: bool) -> Reply {
+        // A heartbeat or step probe can start between idle preflight and
+        // audit commit. Permit a task fetch to queue briefly behind it.
+        // Never resend after submit, including on an ambiguous timeout.
+        let service = bounded && args.first() == Some(&"fetch");
+        let advisory = bounded && !service;
         let (reply, rx) = mpsc::sync_channel(1);
         self.sessions
             .lock()
@@ -142,9 +153,15 @@ impl Hub {
                 advisory,
                 args: args.iter().map(|s| s.to_string()).collect(),
                 reply,
-                until: Instant::now() + Duration::from_secs(if advisory { 1 } else { 5 }),
+                until: Instant::now() + Duration::from_secs(if bounded { 1 } else { 5 }),
             })?;
-        let timeout = Duration::from_secs(if advisory { 6 } else { 95 });
+        let timeout = Duration::from_secs(if service {
+            12
+        } else if advisory {
+            6
+        } else {
+            95
+        });
         let mut result = rx.recv_timeout(timeout).map_err(|_| missing(alias))??;
         if let Some(obj) = result.as_object_mut() {
             obj.insert("host".into(), json!(alias));

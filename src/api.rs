@@ -196,12 +196,17 @@ fn stream(dir: PathBuf, mut cursor: i64) -> Answer {
         .body(StreamBody::new(tokio_stream::wrappers::ReceiverStream::new(rx)).boxed_unsync())
         .unwrap()
 }
+fn private_task_run(start: bool, arch: Option<&Value>, spec: &Launch) -> bool {
+    start && arch.is_none_or(|a| a == "amd64") && spec.network == "private" && runner_size(spec)
+}
 fn runner_allowed(spec: &Launch) -> bool {
+    runner_size(spec) && spec.network == "none"
+}
+fn runner_size(spec: &Launch) -> bool {
     spec.resources.vcpu <= 1
         && spec.resources.memory_mib <= 1024
         && spec.resources.scratch_gib <= 4
         && spec.lease_seconds <= 3600
-        && spec.network == "none"
 }
 
 fn preview(hub: &Hub, actor: &str, account: &Account, key: Option<&str>, body: Value) -> Answer {
@@ -363,7 +368,17 @@ fn route(
             command.extend(["--trust".into(), "private".into()]);
         }
         if account.role == Role::Runner && !runner_allowed(&spec) {
-            return denied();
+            let (Some(g), Some(writer)) = (&account.grant, &hub.writer) else {
+                return denied();
+            };
+            if !private_task_run(start, obj.get("arch"), &spec) {
+                return denied();
+            }
+            match writer.private_launch(g, key, &spec) {
+                Ok(true) => (),
+                Ok(false) => return denied(),
+                Err(_) => return failed(),
+            }
         }
         return outcome(call(
             &command.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -749,6 +764,23 @@ mod tests {
         assert_eq!(call(Role::Runner, None, extra), 400);
         let _held = hub.preview_gate.lock().unwrap();
         assert_eq!(call(Role::Runner, None, input), 503);
+    }
+
+    #[test]
+    fn private_task_needs_immediate_amd64_launch_and_runner_limits() {
+        let spec = Launch::parse(
+            "job-123",
+            &["--network", "private", "--class", "nano", "--ttl", "120"],
+        )
+        .unwrap();
+        assert!(!runner_allowed(&spec));
+        assert!(!private_task_run(false, None, &spec));
+        assert!(!private_task_run(true, Some(&json!("arm64")), &spec));
+        assert!(private_task_run(true, Some(&json!("amd64")), &spec));
+        assert!(private_task_run(true, None, &spec));
+        let mut large = spec;
+        large.resources.vcpu = 2;
+        assert!(!private_task_run(true, None, &large));
     }
 
     #[test]

@@ -449,3 +449,208 @@ pub(crate) fn test_task_history(writer: &Writer) {
         Err(Error::Denied)
     );
 }
+
+fn service_grant() -> Grant {
+    let manifest = format!(
+        r#"{{"revision":"{}","sha256":"{}","runner":"svc-runner","steps":["web.sh"],"artifacts":["out.txt"],"service_port":8080}}"#,
+        "2".repeat(40),
+        "3".repeat(64)
+    );
+    let mut plan: Value = serde_json::from_str(&manifest).unwrap();
+    plan["project"] = json!("demo");
+    plan["plan_sha256"] = json!(hash(manifest.as_bytes()));
+    let g: Grant =
+        parse(json!({"owner":"nick","agent":"svc-agent","expires_at":4102444800_i64,"plan":plan}))
+            .unwrap();
+    assert!(g.valid());
+    g
+}
+
+#[test]
+fn service_permission_is_part_of_the_digest() {
+    let mut g = service_grant();
+    g.plan.service_port = None;
+    assert!(!g.valid());
+    g.plan.service_port = Some(8081);
+    assert!(!g.valid());
+}
+pub(crate) fn test_task_service(writer: &Writer) {
+    let g = service_grant();
+    let task = "1234567890abcdef".repeat(2);
+    let run = "7890abcdef123456".repeat(2);
+    let cid = format!("c-{}", "9f".repeat(16));
+    let spec = cells_core::compute::Launch::parse(
+        &format!("job-{}", &run[..12]),
+        &[
+            "--class",
+            "nano",
+            "--ttl",
+            "120",
+            "--image",
+            "busybox",
+            "--network",
+            "private",
+        ],
+    )
+    .unwrap();
+    let refused = |grant: &Grant| {
+        writer.task_service(
+            grant,
+            &task,
+            |_| true,
+            |_, _| panic!("unauthorized request reached the guest"),
+        )
+    };
+    assert_eq!(refused(&g), Err(Error::Unknown));
+    assert!(!writer.private_launch(&g, &run, &spec).unwrap());
+    let mutate = |sql: &str| writer.0.lock().unwrap().execute(sql, &[&task]).unwrap();
+    {
+        let mut db = writer.0.lock().unwrap();
+        db.execute("INSERT INTO tasks(task_id,owner_id,agent,runner,project,revision,plan_sha256,resources,expires_at,deadline,claim_id,run_key,cooperative,state)
+         VALUES($1,'nick','svc-agent','svc-runner','demo',$2,$3,$4::text::jsonb,now()+interval '1 hour',now()+interval '300 seconds',gen_random_uuid(),$5,true,'running')",
+         &[&task,&g.plan.revision,&g.plan.plan_sha256,&json!({"class":"nano","image":"busybox","ttl":120}).to_string(),&run]).unwrap();
+        db.execute("INSERT INTO operations(request_id,actor,host,cell_id,verb,state) VALUES ($1,'svc-runner','host',$2,'run','ok')",&[&run,&cid]).unwrap();
+        db.execute("INSERT INTO ownership(request_id,actor,host,cell_id) VALUES ($1,'svc-runner','host',$2)",&[&run,&cid]).unwrap();
+        db.execute(
+            "INSERT INTO assignments(name,host,id) VALUES ('job-7890abcdef12','host',$1)",
+            &[&cid],
+        )
+        .unwrap();
+    }
+    assert!(writer.private_launch(&g, &run, &spec).unwrap());
+    let mut enlarged = spec.clone();
+    enlarged.lease_seconds += 1;
+    assert!(!writer.private_launch(&g, &run, &enlarged).unwrap());
+    assert_eq!(refused(&g), Err(Error::Unknown));
+    mutate("UPDATE tasks SET step='web.sh' WHERE task_id=$1");
+    let mut other = service_grant();
+    other.agent = "another".into();
+    assert_eq!(refused(&other), Err(Error::Unknown));
+    other.agent = g.agent.clone();
+    other.plan.service_port = None;
+    assert_eq!(refused(&other), Err(Error::Denied));
+    other.plan.service_port = Some(8080);
+    other.expires_at = 1;
+    assert_eq!(refused(&other), Err(Error::Unknown));
+    for (flag, inverse) in [
+        ("cancel_requested=true", "cancel_requested=false"),
+        ("deadline=now()", "deadline=now()+interval '300 seconds'"),
+        ("expires_at=now()", "expires_at=now()+interval '1 hour'"),
+        ("state='succeeded'", "state='running'"),
+    ] {
+        mutate(&format!("UPDATE tasks SET {flag} WHERE task_id=$1"));
+        assert_eq!(refused(&g), Err(Error::Unknown));
+        mutate(&format!("UPDATE tasks SET {inverse} WHERE task_id=$1"));
+    }
+    // Check a genuine lease expiry independently of the task deadline.
+    for (invalidate, restore) in [
+        (
+            "UPDATE ownership SET released_at=now() WHERE cell_id=$1",
+            "UPDATE ownership SET released_at=NULL WHERE cell_id=$1",
+        ),
+        (
+            "UPDATE assignments SET host='other' WHERE id=$1",
+            "UPDATE assignments SET host='host' WHERE id=$1",
+        ),
+        (
+            "UPDATE assignments SET name='unrelated' WHERE id=$1",
+            "UPDATE assignments SET name='job-7890abcdef12' WHERE id=$1",
+        ),
+    ] {
+        let apply = |sql: &str| writer.0.lock().unwrap().execute(sql, &[&cid]).unwrap();
+        assert_eq!(apply(invalidate), 1);
+        assert_eq!(refused(&g), Err(Error::Unknown));
+        assert_eq!(apply(restore), 1);
+    }
+    mutate("UPDATE tasks SET created_at=now()-interval '10 minutes' WHERE task_id=$1");
+    let age_run = |sql: &str| writer.0.lock().unwrap().execute(sql, &[&run]).unwrap();
+    age_run("UPDATE operations SET started_at=now()-interval '3 minutes' WHERE request_id=$1");
+    assert_eq!(refused(&g), Err(Error::Unknown));
+    age_run("UPDATE operations SET started_at=now() WHERE request_id=$1");
+    assert_eq!(
+        writer.task_service(&g, &task, |_| false, |_, _| panic!("busy worker contacted")),
+        Err(Error::Unavailable)
+    );
+    let result = writer
+        .task_service(
+            &g,
+            &task,
+            |_| true,
+            |host, args| {
+                assert_eq!(host, "host");
+                assert_eq!(args, ["fetch", &format!("{cid}@1"), "8080"]);
+                Ok(json!({"id":cid,"body":"test","extra":"hidden"}))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        result,
+        json!({"task_id":task,"plan_sha256":g.plan.plan_sha256,"port":8080,"untrusted_text":"test"})
+    );
+    assert_eq!(refused(&g), Err(Error::Conflict));
+    // A different task tests the post-flight fence and unlocked dispatch.
+    let next = "abcdef1234567890".repeat(2);
+    writer
+        .0
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET task_id=$2 WHERE task_id=$1",
+            &[&task, &next],
+        )
+        .unwrap();
+    assert_eq!(
+        writer.task_service(
+            &g,
+            &next,
+            |_| true,
+            |_, _| {
+                writer
+                    .0
+                    .try_lock()
+                    .unwrap()
+                    .execute(
+                        "UPDATE tasks SET cancel_requested=true WHERE task_id=$1",
+                        &[&next],
+                    )
+                    .unwrap();
+                Ok(json!({"id":cid,"body":"discard"}))
+            }
+        ),
+        Err(Error::Unknown)
+    );
+    let mut db = writer.0.lock().unwrap();
+    let states:Vec<String>=db.query("SELECT state FROM operations WHERE actor='svc-agent' AND verb='task-service' ORDER BY seq",&[]).unwrap().into_iter().map(|r|r.get(0)).collect();
+    assert_eq!(states, ["ok", "unconfirmed"]);
+    drop(db);
+    let mut current = next;
+    for (index, response) in [
+        Err(json!({"error":"lost reply"})),
+        Ok(json!({"id":"other","body":"discard"})),
+        Ok(json!({"id":cid,"body":"x".repeat(4097)})),
+        Ok(json!({"id":cid,"body":"a\0b"})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let fresh = format!("{:032x}", index + 600);
+        writer
+            .0
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET task_id=$2,cancel_requested=false WHERE task_id=$1",
+                &[&current, &fresh],
+            )
+            .unwrap();
+        assert_eq!(
+            writer.task_service(&g, &fresh, |_| true, |_, _| response),
+            Err(Error::Unavailable)
+        );
+        assert_eq!(
+            writer.task_service(&g, &fresh, |_| true, |_, _| panic!("failed read repeated")),
+            Err(Error::Conflict)
+        );
+        current = fresh;
+    }
+}

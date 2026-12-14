@@ -1,0 +1,116 @@
+//! A reviewed service task permits exactly one GET /, on its first boot.
+//! Only the task ID enters from the submitter. The ledger selects the target.
+use super::{Error, Grant, Preview, Result, Writer, cell_id, hash, id};
+use crate::pg::finish;
+use cells_core::compute::Launch;
+use postgres::Client;
+use serde_json::{Value, json};
+
+const PORT: u16 = 8080;
+
+impl Writer {
+    /// The private network exception requires the executor's journaled run
+    /// key, the original resources and the normal generated job name.
+    pub fn private_launch(&self, g: &Grant, key: &str, spec: &Launch) -> Result<bool> {
+        if !id(key)
+            || g.plan.service_port != Some(PORT)
+            || !g.active()
+            || spec.network != "private"
+            || spec.name != format!("job-{}", &key[..12])
+        {
+            return Ok(false);
+        }
+        let mut db = self.0.lock().map_err(|_| Error::Unavailable)?;
+        Self::primary(db.query_one("SELECT NOT pg_is_in_recovery()", &[]).ok());
+        let row = db.query_opt(
+            "SELECT resources::text FROM tasks WHERE run_key=$1 AND owner_id=$2 AND agent=$3
+             AND runner=$4 AND plan_sha256=$5 AND state='running' AND cooperative
+             AND NOT cancel_requested AND expires_at>clock_timestamp() AND deadline>clock_timestamp()
+             AND NOT pg_is_in_recovery()",
+            &[&key, &g.owner, &g.agent, &g.plan.runner, &g.plan.plan_sha256],
+        )?;
+        let Some(row) = row else { return Ok(false) };
+        let input: Preview = serde_json::from_str(row.get(0)).map_err(|_| Error::Unavailable)?;
+        let mut expected = input.launch().map_err(|_| Error::Invalid)?;
+        expected.name = spec.name.clone();
+        expected.network = "private".into();
+        Ok(&expected == spec)
+    }
+
+    pub fn task_service(
+        &self,
+        g: &Grant,
+        task: &str,
+        idle: impl FnOnce(&str) -> bool,
+        send: impl FnOnce(&str, &[&str]) -> std::result::Result<Value, Value>,
+    ) -> Result<Value> {
+        if !id(task) || g.plan.service_port != Some(PORT) {
+            return Err(Error::Denied);
+        }
+        // One deterministic, domain-separated audit key. A lost reply or
+        // failed GET consumes it too. No automatic retries or cached data.
+        let key = &hash(format!("cells/task-service/v1/{task}").as_bytes())[..32];
+        let (host, cid) = {
+            let mut db = self.0.lock().map_err(|_| Error::Unavailable)?;
+            let (host, cid) = destination(&mut db, g, task)?.ok_or(Error::Unknown)?;
+            // Avoid recording an attempt on an already busy or disconnected
+            // host. After the insert the key is consumed, even on a timeout.
+            if !idle(&host) {
+                return Err(Error::Unavailable);
+            }
+            let inserted = db.execute(
+                "INSERT INTO operations(request_id,verb,host,cell_id,state,actor)
+                VALUES ($1,'task-service',$2,$3,'dispatched',$4) ON CONFLICT DO NOTHING",
+                &[&key, &host, &cid, &g.agent],
+            )?;
+            if inserted != 1 {
+                return Err(Error::Conflict);
+            }
+            (host, cid)
+        };
+        let result = send(&host, &["fetch", &format!("{cid}@1"), "8080"]).ok();
+        let text = result
+            .as_ref()
+            .filter(|r| r["id"] == cid)
+            .and_then(|r| r["body"].as_str())
+            .filter(|b| b.len() <= 4096 && !b.contains('\0'));
+        let mut db = self.0.lock().map_err(|_| Error::Unavailable)?;
+        let allowed = destination(&mut db, g, task)?.is_some_and(|(h, c)| h == host && c == cid);
+        let status = if allowed && text.is_some() {
+            "ok"
+        } else {
+            "unconfirmed"
+        };
+        finish(&mut db, key, Some(&host), Some(&cid), status, false, None)
+            .map_err(|_| Error::Unavailable)?;
+        if !allowed {
+            return Err(Error::Unknown);
+        }
+        Ok(
+            json!({"task_id":task,"plan_sha256":g.plan.plan_sha256,"port":PORT,
+            "untrusted_text":text.ok_or(Error::Unavailable)?}),
+        )
+    }
+}
+fn destination(db: &mut Client, g: &Grant, task: &str) -> Result<Option<(String, String)>> {
+    if !g.active() {
+        return Ok(None);
+    }
+    Writer::primary(db.query_one("SELECT NOT pg_is_in_recovery()", &[]).ok());
+    let row = db.query_opt(
+        "SELECT a.host,a.id FROM tasks t
+        JOIN operations p ON p.request_id=t.run_key AND p.actor=t.runner AND p.verb='run' AND p.state='ok'
+        JOIN ownership o ON o.request_id=p.request_id AND o.actor=t.runner AND o.released_at IS NULL
+        JOIN assignments a ON a.id=p.cell_id AND a.host=p.host AND a.id=o.cell_id AND a.host=o.host
+        WHERE t.task_id=$1 AND t.owner_id=$2 AND t.agent=$3 AND t.runner=$4 AND t.plan_sha256=$5
+        AND a.name='job-' || left(t.run_key,12) AND p.started_at>=t.created_at
+        AND t.state='running' AND t.cooperative AND NOT t.cancel_requested AND t.step IS NOT NULL
+        AND t.expires_at>clock_timestamp() AND t.deadline>clock_timestamp()
+        AND p.started_at+((t.resources->>'ttl')::int * interval '1 second')>clock_timestamp()
+        AND NOT pg_is_in_recovery()",
+        &[&task, &g.owner, &g.agent, &g.plan.runner, &g.plan.plan_sha256],
+    )?;
+    Ok(row
+        .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)))
+        .filter(|(_, id)| cell_id(id)))
+}

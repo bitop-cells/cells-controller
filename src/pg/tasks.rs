@@ -19,6 +19,8 @@ pub struct Grant {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Plan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_port: Option<u16>,
     pub project: String,
     revision: String,
     sha256: String,
@@ -60,6 +62,8 @@ impl Grant {
             runner: &'a str,
             steps: &'a [String],
             artifacts: &'a [String],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            service_port: Option<u16>,
         }
         let manifest = Manifest {
             revision: &p.revision,
@@ -67,8 +71,10 @@ impl Grant {
             runner: &p.runner,
             steps: &p.steps,
             artifacts: &p.artifacts,
+            service_port: p.service_port,
         };
-        label(&self.owner)
+        matches!(p.service_port, None | Some(8080))
+            && label(&self.owner)
             && label(&self.agent)
             && label(&p.runner)
             && safe(&p.project)
@@ -592,6 +598,7 @@ fn dispatch(
     }
 }
 mod report;
+mod service;
 
 /// Independent, bounded sessions for list/detail. Neither a slow reader nor a
 /// lost read connection can interrupt the writer's session advisory lock.
@@ -689,4 +696,4 @@ impl Writer {
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(super) use tests::test_task_history;
+pub(super) use tests::{test_task_history, test_task_service};

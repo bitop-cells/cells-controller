@@ -684,5 +684,6 @@ mod tests {
         );
         assert!(lookup(actor, &put).is_none());
         tasks::test_task_history(&writer);
+        tasks::test_task_service(&writer);
     }
 }

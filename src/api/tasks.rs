@@ -54,6 +54,25 @@ pub(super) fn identity(account: &Account, actor: &str) -> Answer {
     reply(200, me)
 }
 
+fn service_request<'a>(
+    access: Access<'a>,
+    task: &str,
+    method: &str,
+    key: Option<&str>,
+    body: &Value,
+) -> Result<&'a Grant, Error> {
+    let Access::Agent(g) = access else {
+        return Err(Error::Denied);
+    };
+    if g.plan.service_port != Some(8080) || !g.active() {
+        return Err(Error::Denied);
+    }
+    if method != "POST" || key != Some(task) || !valid_hex(task) || *body != json!({}) {
+        return Err(Error::Invalid);
+    }
+    Ok(g)
+}
+
 pub(super) fn handle(
     hub: &Hub,
     actor: &str,
@@ -73,7 +92,19 @@ pub(super) fn handle(
         return failed();
     };
     let parts = path.split('/').skip(3).collect::<Vec<_>>();
-    match writer.task(access, method, &parts, key, body) {
+    let response = if let [task, "service"] = parts.as_slice() {
+        service_request(access, task, method, key, &body).and_then(|g| {
+            writer.task_service(
+                g,
+                task,
+                |host| hub.idle(host),
+                |host, args| hub.dispatch(host, args, true),
+            )
+        })
+    } else {
+        writer.task(access, method, &parts, key, body)
+    };
+    match response {
         Ok(v) => reply(200, v),
         Err(Error::Invalid) => bad(),
         Err(Error::Denied) => denied(),
@@ -81,5 +112,46 @@ pub(super) fn handle(
         Err(Error::Conflict) => error(409, "task already recorded or transition unavailable"),
         Err(Error::Full) => error(429, "task queue full"),
         Err(Error::Unavailable) => failed(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_requires_scoped_submitter_and_exact_task_request() {
+        let mut g: Grant = serde_json::from_value(json!({
+            "owner":"member", "agent":"submitter", "expires_at":4102444800_i64,
+            "plan":{"project":"demo","revision":"0".repeat(40),"sha256":"a".repeat(64),
+            "runner":"runner","steps":["test.sh"],"artifacts":["report.txt"],
+            "plan_sha256":"b".repeat(64),"service_port":8080}
+        }))
+        .unwrap();
+        let task = "a".repeat(32);
+        let key = Some(task.as_str());
+        let request =
+            |access, method, k, body| service_request(access, &task, method, k, &body).map(|_| ());
+        assert_eq!(request(Access::Agent(&g), "POST", key, json!({})), Ok(()));
+        for access in [Access::Member("member"), Access::Worker(&g)] {
+            assert_eq!(request(access, "POST", key, json!({})), Err(Error::Denied));
+        }
+        for (method, k, body) in [
+            ("GET", key, json!({})),
+            ("POST", None, json!({})),
+            ("POST", Some("other"), json!({})),
+            ("POST", key, json!({"port":8080})),
+            ("POST", key, json!({"path":"/"})),
+        ] {
+            assert_eq!(
+                request(Access::Agent(&g), method, k, body),
+                Err(Error::Invalid)
+            );
+        }
+        g.plan.service_port = None;
+        assert!(matches!(
+            service_request(Access::Agent(&g), &task, "POST", key, &json!({})),
+            Err(Error::Denied)
+        ));
     }
 }
