@@ -25,6 +25,7 @@ struct OwnedCell {
     actor: String,
     id: String,
     name: String,
+    host: String,
     request_id: String,
     created_at: i64,
 }
@@ -59,7 +60,7 @@ fn name_for(key: &str) -> String {
 // Every join is an equality on the same Cell, host and original key, so a
 // later reservation of the name, a reassigned ID or a released ownership
 // cannot be attributed to this actor.
-const OWNED: &str = "SELECT o.actor,a.id,a.name,p.request_id,
+const OWNED: &str = "SELECT o.actor,a.id,a.name,a.host,p.request_id,
         floor(extract(epoch FROM p.started_at))::bigint FROM ownership o
     JOIN operations p ON p.request_id=o.request_id AND p.actor=o.actor
         AND p.verb IN ('create','run') AND p.state='ok'
@@ -104,10 +105,12 @@ fn query_owned(
         let actor: String = row.try_get(0).map_err(|_| Error::Unavailable)?;
         let cell: String = row.try_get(1).map_err(|_| Error::Unavailable)?;
         let name: String = row.try_get(2).map_err(|_| Error::Unavailable)?;
-        let key: String = row.try_get(3).map_err(|_| Error::Unavailable)?;
-        let created_at: i64 = row.try_get(4).map_err(|_| Error::Unavailable)?;
+        let host: String = row.try_get(3).map_err(|_| Error::Unavailable)?;
+        let key: String = row.try_get(4).map_err(|_| Error::Unavailable)?;
+        let created_at: i64 = row.try_get(5).map_err(|_| Error::Unavailable)?;
         if !allowed.contains(actor.as_str())
             || !cell_id(&cell)
+            || !label(&host)
             || !id(&key)
             || name != name_for(&key)
             || created_at < 0
@@ -126,6 +129,7 @@ fn query_owned(
             actor,
             id: cell,
             name,
+            host,
             request_id: key,
             created_at,
         });
@@ -161,6 +165,17 @@ impl Writer {
     /// explicitly owned dedicated service runners from the roster. One
     /// read-only snapshot returns all owned runners (even empty) or fails closed.
     pub fn workspace(&self, owner: &str, agents: &[WorkspaceAgent]) -> Result<Value, Error> {
+        self.workspace_targets(owner, agents).map(|(view, _)| view)
+    }
+
+    /// Like [`Self::workspace`], and in the same read-only primary snapshot
+    /// returns each listed Cell ID mapped to its assigned host alias. The JSON
+    /// payload never includes host aliases.
+    pub fn workspace_targets(
+        &self,
+        owner: &str,
+        agents: &[WorkspaceAgent],
+    ) -> Result<(Value, BTreeMap<String, String>), Error> {
         if !label(owner) || owner == "operator" || agents.len() > WORKSPACE_AGENT_LIMIT {
             return Err(Error::Unavailable);
         }
@@ -189,6 +204,7 @@ impl Writer {
             }
             let mut counts: BTreeMap<String, i64> = BTreeMap::new();
             let mut by_actor: BTreeMap<String, Vec<WorkspaceCell>> = BTreeMap::new();
+            let mut targets: BTreeMap<String, String> = BTreeMap::new();
             if !names.is_empty() {
                 for row in tx.query(COUNT_ACTIVE_ACTORS, &[&names])? {
                     let actor: String = row.try_get(0).map_err(|_| Error::Unavailable)?;
@@ -201,6 +217,9 @@ impl Writer {
                     }
                 }
                 for cell in query_owned(tx, &names, false)? {
+                    if targets.insert(cell.id.clone(), cell.host).is_some() {
+                        return Err(Error::Unavailable);
+                    }
                     by_actor.entry(cell.actor).or_default().push(WorkspaceCell {
                         id: cell.id,
                         name: cell.name,
@@ -209,6 +228,7 @@ impl Writer {
                 }
             }
             let mut out = Vec::with_capacity(ordered.len());
+            let mut listed = 0usize;
             for (name, quota) in ordered {
                 let mut cells = by_actor.remove(name).unwrap_or_default();
                 cells.sort_by(|a, b| a.id.cmp(&b.id));
@@ -216,6 +236,7 @@ impl Writer {
                 if used < i64::try_from(cells.len()).map_err(|_| Error::Unavailable)? {
                     return Err(Error::Unavailable);
                 }
+                listed += cells.len();
                 out.push(WorkspaceAgentView {
                     name: name.to_owned(),
                     quota,
@@ -223,15 +244,16 @@ impl Writer {
                     cells,
                 });
             }
-            if !by_actor.is_empty() {
+            if !by_actor.is_empty() || targets.len() != listed {
                 return Err(Error::Unavailable);
             }
-            serde_json::to_value(Workspace {
+            let view = serde_json::to_value(Workspace {
                 task_owner: owner.to_owned(),
                 observed_at,
                 agents: out,
             })
-            .map_err(|_| Error::Unavailable)
+            .map_err(|_| Error::Unavailable)?;
+            Ok((view, targets))
         })
     }
 }
@@ -632,11 +654,36 @@ pub(super) fn test_workspace(writer: &Writer, ledger: &mut super::Ledger) {
         .workspace("ws-bob", &[agent("ws-bob-runner", 3)])
         .unwrap();
     let carol = writer.workspace("ws-carol", &[]).unwrap();
+    let (alice_view, alice_targets) = writer.workspace_targets("ws-alice", &alice_agents).unwrap();
+    let (bob_view, bob_targets) = writer
+        .workspace_targets("ws-bob", &[agent("ws-bob-runner", 3)])
+        .unwrap();
+    let (carol_view, carol_targets) = writer.workspace_targets("ws-carol", &[]).unwrap();
     assert_eq!(
         counts_before(),
         before,
         "workspace never writes ledger rows"
     );
+
+    assert_eq!(alice_view["task_owner"], alice["task_owner"]);
+    assert_eq!(alice_view["agents"], alice["agents"]);
+    assert_eq!(
+        alice_targets,
+        BTreeMap::from([
+            (c1.clone(), "worker".to_owned()),
+            (c2.clone(), "worker".to_owned()),
+        ])
+    );
+    assert!(!alice_view.to_string().contains("worker"));
+    assert_eq!(bob_view["task_owner"], bob["task_owner"]);
+    assert_eq!(bob_view["agents"], bob["agents"]);
+    assert_eq!(
+        bob_targets,
+        BTreeMap::from([(c_bob.clone(), "worker".to_owned())])
+    );
+    assert!(!bob_view.to_string().contains("worker"));
+    assert_eq!(carol_view["agents"], json!([]));
+    assert!(carol_targets.is_empty());
 
     assert_eq!(alice["task_owner"], "ws-alice");
     assert_eq!(
@@ -718,6 +765,14 @@ pub(super) fn test_workspace(writer: &Writer, ledger: &mut super::Ledger) {
         after_del["agents"][0]["cells"],
         json!([{"id": c1, "name": name_for(&k1), "created_at": 1_700_000_123_i64}])
     );
+    let (after_del_view, after_del_targets) =
+        writer.workspace_targets("ws-alice", &alice_agents).unwrap();
+    assert_eq!(after_del_view["agents"], after_del["agents"]);
+    assert_eq!(
+        after_del_targets,
+        BTreeMap::from([(c1.clone(), "worker".to_owned())])
+    );
+    assert!(!after_del_view.to_string().contains("worker"));
 
     // Reconciliation expiry removes assignment and releases ownership; reusing
     // the name under a new ID is never attributed.
@@ -740,12 +795,24 @@ pub(super) fn test_workspace(writer: &Writer, ledger: &mut super::Ledger) {
     let after_exp = writer.workspace("ws-alice", &alice_agents).unwrap();
     assert_eq!(after_exp["agents"][0]["used"], 4);
     assert_eq!(after_exp["agents"][0]["cells"], json!([]));
+    let (after_exp_view, after_exp_targets) =
+        writer.workspace_targets("ws-alice", &alice_agents).unwrap();
+    assert_eq!(after_exp_view["agents"], after_exp["agents"]);
+    assert!(after_exp_targets.is_empty());
     // Bob's cell on the same host is untouched.
     let bob_after = writer
         .workspace("ws-bob", &[agent("ws-bob-runner", 3)])
         .unwrap();
     assert_eq!(bob_after["agents"][0]["used"], 1);
     assert_eq!(bob_after["agents"][0]["cells"].as_array().unwrap().len(), 1);
+    let (bob_after_view, bob_after_targets) = writer
+        .workspace_targets("ws-bob", &[agent("ws-bob-runner", 3)])
+        .unwrap();
+    assert_eq!(bob_after_view["agents"], bob_after["agents"]);
+    assert_eq!(
+        bob_after_targets,
+        BTreeMap::from([(c_bob.clone(), "worker".to_owned())])
+    );
 
     // Fail closed on malformed/ambiguous data on an owned runner, without
     // affecting another member.
@@ -800,5 +867,204 @@ pub(super) fn test_workspace(writer: &Writer, ledger: &mut super::Ledger) {
     assert_eq!(
         writer.workspace("ws-alice", &[agent("ws-alice", 1)]),
         Err(Error::Unavailable)
+    );
+    assert_eq!(
+        writer.workspace_targets("operator", &[]),
+        Err(Error::Unavailable)
+    );
+    assert_eq!(
+        writer.workspace_targets("ws-alice", &[agent("ws-alice", 1)]),
+        Err(Error::Unavailable)
+    );
+
+    // workspace_targets across multiple hosts and two distinct owners: exact
+    // host alias per owned listed Cell ID, no host alias in JSON, and release
+    // drops the Cell from both payload and targets without touching the other owner.
+    let owner_a_agents = [agent("ws-ta-two", 3), agent("ws-ta-one", 2)];
+    let owner_b_agents = [agent("ws-tb-one", 4)];
+    let (ka1, ca1) = (key(0x2101), cell(0x2101));
+    let (ka2, ca2) = (key(0x2102), cell(0x2102));
+    let (kb1, cb1) = (key(0x2103), cell(0x2103));
+    let (kb2, cb2) = (key(0x2104), cell(0x2104));
+    launch(
+        "ws-ta-one",
+        "run",
+        &ka1,
+        Some(&ca1),
+        &name_for(&ka1),
+        "ws-east",
+        true,
+        false,
+        Some(1_700_001_001.2),
+    );
+    launch(
+        "ws-ta-two",
+        "create",
+        &ka2,
+        Some(&ca2),
+        &name_for(&ka2),
+        "ws-west",
+        true,
+        false,
+        Some(1_700_001_002.9),
+    );
+    launch(
+        "ws-tb-one",
+        "run",
+        &kb1,
+        Some(&cb1),
+        &name_for(&kb1),
+        "ws-east",
+        true,
+        false,
+        Some(1_700_001_003.4),
+    );
+    launch(
+        "ws-tb-one",
+        "run",
+        &kb2,
+        Some(&cb2),
+        &name_for(&kb2),
+        "ws-west",
+        true,
+        false,
+        Some(1_700_001_004.7),
+    );
+
+    let before = counts_before();
+    let plain_a = writer.workspace("ws-targets-a", &owner_a_agents).unwrap();
+    let (view_a, targets_a) = writer
+        .workspace_targets("ws-targets-a", &owner_a_agents)
+        .unwrap();
+    let (view_b, targets_b) = writer
+        .workspace_targets("ws-targets-b", &owner_b_agents)
+        .unwrap();
+    assert_eq!(counts_before(), before);
+    assert_eq!(view_a["task_owner"], plain_a["task_owner"]);
+    assert_eq!(view_a["agents"], plain_a["agents"]);
+    assert_eq!(
+        targets_a,
+        BTreeMap::from([
+            (ca1.clone(), "ws-east".to_owned()),
+            (ca2.clone(), "ws-west".to_owned()),
+        ])
+    );
+    assert_eq!(
+        targets_b,
+        BTreeMap::from([
+            (cb1.clone(), "ws-east".to_owned()),
+            (cb2.clone(), "ws-west".to_owned()),
+        ])
+    );
+    for view in [&view_a, &view_b] {
+        assert_eq!(
+            keys_of(view),
+            BTreeSet::from([
+                "agents".to_owned(),
+                "observed_at".to_owned(),
+                "task_owner".to_owned(),
+            ])
+        );
+        for entry in view["agents"].as_array().unwrap() {
+            assert_eq!(
+                keys_of(entry),
+                BTreeSet::from([
+                    "cells".to_owned(),
+                    "name".to_owned(),
+                    "quota".to_owned(),
+                    "used".to_owned(),
+                ])
+            );
+            for item in entry["cells"].as_array().unwrap() {
+                assert_eq!(
+                    keys_of(item),
+                    BTreeSet::from(["created_at".to_owned(), "id".to_owned(), "name".to_owned()])
+                );
+            }
+        }
+        let text = view.to_string();
+        assert!(!text.contains("ws-east"));
+        assert!(!text.contains("ws-west"));
+        assert!(!text.contains("\"host\""));
+    }
+
+    // Verified release removes the released Cell from both view and targets.
+    {
+        let mut db = writer.0.lock().unwrap();
+        let del = key(0x2105);
+        claim(
+            &mut db,
+            &del,
+            "ws-ta-one",
+            16,
+            "delete",
+            Some("ws-east"),
+            Some(&ca1),
+            None,
+        )
+        .unwrap();
+        finish(
+            &mut db,
+            &del,
+            Some("ws-east"),
+            Some(&ca1),
+            "ok",
+            false,
+            None,
+        )
+        .unwrap();
+    }
+    let (view_a_del, targets_a_del) = writer
+        .workspace_targets("ws-targets-a", &owner_a_agents)
+        .unwrap();
+    assert_eq!(view_a_del["agents"][0]["cells"], json!([]));
+    assert_eq!(view_a_del["agents"][0]["used"], 0);
+    assert_eq!(
+        targets_a_del,
+        BTreeMap::from([(ca2.clone(), "ws-west".to_owned())])
+    );
+    assert!(!view_a_del.to_string().contains("ws-east"));
+    assert!(!view_a_del.to_string().contains("ws-west"));
+
+    // Reconciliation expiry on ws-west drops owner A's remaining Cell while
+    // keeping owner B's Cells on both hosts.
+    ledger
+        .observe("ws-west", &[(name_for(&kb2), cb2.clone())])
+        .unwrap();
+    let (view_a_exp, targets_a_exp) = writer
+        .workspace_targets("ws-targets-a", &owner_a_agents)
+        .unwrap();
+    assert_eq!(view_a_exp["agents"][1]["cells"], json!([]));
+    assert_eq!(view_a_exp["agents"][1]["used"], 0);
+    assert!(targets_a_exp.is_empty());
+    let (view_b_after, targets_b_after) = writer
+        .workspace_targets("ws-targets-b", &owner_b_agents)
+        .unwrap();
+    assert_eq!(view_b_after["agents"], view_b["agents"]);
+    assert_eq!(targets_b_after, targets_b);
+
+    // A malformed host alias fails closed without affecting another owner.
+    let (k_bad_host, c_bad_host) = (key(0x2106), cell(0x2106));
+    launch(
+        "ws-bad-host",
+        "run",
+        &k_bad_host,
+        Some(&c_bad_host),
+        &name_for(&k_bad_host),
+        "Not A Host",
+        true,
+        false,
+        Some(1_700_001_005.0),
+    );
+    assert_eq!(
+        writer.workspace_targets("ws-bad-host-owner", &[agent("ws-bad-host", 1)]),
+        Err(Error::Unavailable)
+    );
+    assert_eq!(
+        writer
+            .workspace_targets("ws-targets-b", &owner_b_agents)
+            .unwrap()
+            .1,
+        targets_b
     );
 }

@@ -4,6 +4,8 @@
 mod api;
 #[cfg(feature = "pg")]
 mod gateway;
+#[cfg(feature = "pg")]
+mod observations;
 use cells_controller::router::Router;
 use cells_core::link::{self, Server};
 use serde_json::{Value, json};
@@ -22,6 +24,8 @@ use std::{
 
 type Reply = Result<Value, Value>;
 struct Session {
+    #[cfg(feature = "pg")]
+    inventory: observations::Inventory,
     #[cfg(feature = "pg")]
     control: Option<cells_controller::relay::Control>,
     tx: SyncSender<Job>,
@@ -55,6 +59,7 @@ struct Job {
     reply: SyncSender<Reply>,
     until: Instant,
 }
+const LINK_READ: Duration = Duration::from_secs(94);
 impl Job {
     fn new(
         args: &[&str],
@@ -68,7 +73,7 @@ impl Job {
         let (advisory, queue, read, wait) = match (bounded, args.first()) {
             (true, Some(&"fetch")) => (false, 1, 10, 12),
             (true, _) => (true, 1, 5, 6),
-            (false, _) => (false, 5, 94, 95),
+            (false, _) => (false, 5, LINK_READ.as_secs(), 95),
         };
         let job = Self {
             advisory,
@@ -301,6 +306,8 @@ impl Hub {
                 alias.to_owned(),
                 Session {
                     #[cfg(feature = "pg")]
+                    inventory: Default::default(),
+                    #[cfg(feature = "pg")]
                     control,
                     tx,
                     waiting: false,
@@ -330,7 +337,13 @@ impl Hub {
                                 .send(Err(json!({"error":"host busy; request not sent"})));
                             continue;
                         }
+                        #[cfg(feature = "pg")]
+                        let sample = observations::before(self, alias, &job.args);
                         let mut response = exchange(&job.args, job.read_timeout)?;
+                        #[cfg(feature = "pg")]
+                        if let Some(started) = sample {
+                            observations::record(self, alias, started, &response);
+                        }
                         if job.args.first().is_some_and(|s| s == "inspect")
                             && let Ok(Value::Object(ref mut obj)) = response
                         {
@@ -481,6 +494,8 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(1);
         let mut session = Session {
             #[cfg(feature = "pg")]
+            inventory: Default::default(),
+            #[cfg(feature = "pg")]
             control: None,
             tx,
             waiting: false,
@@ -510,6 +525,8 @@ mod tests {
     fn task_fetch_queues_once_with_a_short_deadline_and_bounded_link_read() {
         let (tx, rx) = mpsc::sync_channel(1);
         let mut session = Session {
+            #[cfg(feature = "pg")]
+            inventory: Default::default(),
             #[cfg(feature = "pg")]
             control: None,
             tx,

@@ -103,6 +103,18 @@ content are never returned. More than 32 agents, more than 8 listed cells on
 any runner, or any malformed or ambiguous row fails with 503 rather than a
 partial view. The controller calls no worker and writes no ledger row.
 
+`GET /v1/workspace/observed` applies the same member and request checks.
+It adds an optional `observation` with power state, generation, lease expiry
+and sample time. The authenticated session keeps recent inventory. On a
+cache miss the controller can request a list from each relevant idle worker
+at most once per ten seconds, unless lifecycle dispatch clears the cache.
+It waits up to 1.5 seconds across all workers, then checks ownership again.
+The list skips ledger reconciliation and guest commands. The worker still
+performs its standard cleanup of expired leases. A slow inventory can keep
+the worker link busy after the member response has returned. Missing,
+stale or near-expiry samples leave the assignment visible without status.
+Upgrade the controller before the portal and reverse that order for rollback.
+
 ## Compute groups
 
 Deploy the additive ledger schema and controller before enabling the new

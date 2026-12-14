@@ -720,11 +720,11 @@ fn workspace(
     actor: &str,
     account: &Account,
     roster: &Roster,
-    method: &str,
+    route: (&str, &str),
     key: bool,
     body: &Value,
 ) -> Answer {
-    if method != "GET" || !account.member() {
+    if route.0 != "GET" || !account.member() {
         return denied();
     }
     if key || *body != json!({}) {
@@ -736,7 +736,12 @@ fn workspace(
     let Some(writer) = &hub.writer else {
         return failed();
     };
-    match writer.workspace(actor, &agents) {
+    let result = if route.1 == observations::PATH {
+        observations::read(hub, writer, actor, &agents)
+    } else {
+        writer.workspace(actor, &agents)
+    };
+    match result {
         Ok(listing) => reply(200, listing),
         Err(_) => failed(),
     }
@@ -851,13 +856,13 @@ where
                 &obj,
             );
         }
-        if head.uri.path() == "/v1/workspace" {
+        if matches!(head.uri.path(), "/v1/workspace" | observations::PATH) {
             return workspace(
                 &hub,
                 &actor,
                 &account,
                 &roster,
-                head.method.as_str(),
+                (head.method.as_str(), head.uri.path()),
                 key.is_some(),
                 &obj,
             );
@@ -959,7 +964,7 @@ pub(super) fn start(listener: TcpListener, hub: Arc<Hub>) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1010,7 +1015,7 @@ mod tests {
             );
         }
     }
-    pub(super) fn isolated_hub() -> Hub {
+    pub(crate) fn isolated_hub() -> Hub {
         Hub {
             hosts: vec![],
             sessions: Default::default(),
@@ -1450,82 +1455,83 @@ mod tests {
             }
         };
 
-        // Every non-member role is refused.
-        for actor in [
-            "runner",
-            "task-runner",
-            "sub",
-            "viewer",
-            "manager",
-            "operator",
-            "ghost",
-        ] {
-            let req = Request::builder()
+        for path in ["/v1/workspace", observations::PATH] {
+            // Every non-member role is refused.
+            for actor in [
+                "runner",
+                "task-runner",
+                "sub",
+                "viewer",
+                "manager",
+                "operator",
+                "ghost",
+            ] {
+                let req = Request::builder()
+                    .method("GET")
+                    .uri(path)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap();
+                assert_eq!(send(actor, req).await, 403, "actor {actor}");
+            }
+            // Non-GET methods are refused for members.
+            for method in ["POST", "PUT", "DELETE", "PATCH", "HEAD"] {
+                let req = Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap();
+                assert_eq!(send("alice", req).await, 403, "method {method}");
+            }
+            // Subpaths under /v1/workspace are refused.
+            let subpath = Request::builder()
                 .method("GET")
-                .uri("/v1/workspace")
+                .uri(format!("{path}/extra"))
                 .body(Full::new(Bytes::new()))
                 .unwrap();
-            assert_eq!(send(actor, req).await, 403, "actor {actor}");
-        }
-        // Non-GET methods are refused for members.
-        for method in ["POST", "PUT", "DELETE", "PATCH", "HEAD"] {
-            let req = Request::builder()
-                .method(method)
-                .uri("/v1/workspace")
-                .body(Full::new(Bytes::new()))
-                .unwrap();
-            assert_eq!(send("alice", req).await, 403, "method {method}");
-        }
-        // Subpaths under /v1/workspace are refused.
-        let subpath = Request::builder()
-            .method("GET")
-            .uri("/v1/workspace/extra")
-            .body(Full::new(Bytes::new()))
-            .unwrap();
-        assert_eq!(send("alice", subpath).await, 403);
+            assert_eq!(send("alice", subpath).await, 403);
 
-        // Queries, Origin header, Idempotency-Key and any GET body are rejected with 400.
-        let with_query = Request::builder()
-            .method("GET")
-            .uri("/v1/workspace?owner=bob")
-            .body(Full::new(Bytes::new()))
-            .unwrap();
-        assert_eq!(send("alice", with_query).await, 400);
-
-        let with_origin = Request::builder()
-            .method("GET")
-            .uri("/v1/workspace")
-            .header("origin", "https://example.invalid")
-            .body(Full::new(Bytes::new()))
-            .unwrap();
-        assert_eq!(send("alice", with_origin).await, 400);
-
-        let with_key = Request::builder()
-            .method("GET")
-            .uri("/v1/workspace")
-            .header("idempotency-key", "1".repeat(32))
-            .body(Full::new(Bytes::new()))
-            .unwrap();
-        assert_eq!(send("alice", with_key).await, 400);
-
-        let with_body = Request::builder()
-            .method("GET")
-            .uri("/v1/workspace")
-            .header("content-type", "application/json")
-            .body(Full::new(Bytes::from_static(b"{}")))
-            .unwrap();
-        assert_eq!(send("alice", with_body).await, 400);
-
-        // Authorized member with unreadable ledger fails closed (503, never empty 200).
-        for member in ["alice", "bob"] {
-            let ok_req = Request::builder()
+            // Queries, Origin header, Idempotency-Key and any GET body are rejected with 400.
+            let with_query = Request::builder()
                 .method("GET")
-                .uri("/v1/workspace")
+                .uri(format!("{path}?owner=bob"))
                 .body(Full::new(Bytes::new()))
                 .unwrap();
-            assert_eq!(send(member, ok_req).await, 503, "member {member}");
-        }
+            assert_eq!(send("alice", with_query).await, 400);
 
+            let with_origin = Request::builder()
+                .method("GET")
+                .uri(path)
+                .header("origin", "https://example.invalid")
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            assert_eq!(send("alice", with_origin).await, 400);
+
+            let with_key = Request::builder()
+                .method("GET")
+                .uri(path)
+                .header("idempotency-key", "1".repeat(32))
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            assert_eq!(send("alice", with_key).await, 400);
+
+            let with_body = Request::builder()
+                .method("GET")
+                .uri(path)
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from_static(b"{}")))
+                .unwrap();
+            assert_eq!(send("alice", with_body).await, 400);
+
+            // Authorized member with unreadable ledger fails closed (503, never empty 200).
+            for member in ["alice", "bob"] {
+                let ok_req = Request::builder()
+                    .method("GET")
+                    .uri(path)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap();
+                assert_eq!(send(member, ok_req).await, 503, "member {member}");
+            }
+        }
         // Direct workspace() check for non-empty parsed body and malformed member account.
         let alice = roster.get("alice").unwrap();
         assert_eq!(
@@ -1534,7 +1540,7 @@ mod tests {
                 "alice",
                 alice,
                 &roster,
-                "GET",
+                ("GET", "/v1/workspace"),
                 false,
                 &json!({"task_owner":"bob"})
             )
@@ -1549,7 +1555,7 @@ mod tests {
                 "alice",
                 &bad_member,
                 &roster,
-                "GET",
+                ("GET", "/v1/workspace"),
                 false,
                 &json!({})
             )
