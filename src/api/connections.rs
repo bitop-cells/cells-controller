@@ -48,6 +48,18 @@ fn busy_projects_do_not_block_other_withdrawals() {
 fn reply_body(c: &ConnectionRequest, expires_at: u64) -> Value {
     json!({"name":c.name,"revision":c.revision,"rules":c.rules,"expires_at":expires_at})
 }
+/// `unconfirmed` is an open receipt only; neither state proves a live grant.
+fn listing(observed_at: u64, held: Vec<pg::connections::Held>) -> Value {
+    let connections: Vec<Value> = held
+        .into_iter()
+        .map(|h| {
+            json!({"name":h.name,"revision":h.revision,"rules":h.rules,
+                "expires_at":h.expires_at,
+                "state":if h.confirmed {"confirmed"} else {"unconfirmed"}})
+        })
+        .collect();
+    json!({"observed_at":observed_at,"connections":connections})
+}
 fn apply(
     hub: &Hub,
     actor: &str,
@@ -144,6 +156,19 @@ pub(super) fn serve(
     let Some(owner) = account.project_owner(actor) else {
         return denied();
     };
+    if method == "GET" {
+        if key.is_some() || !body.is_empty() {
+            return bad();
+        }
+        let Some(writer) = &hub.writer else {
+            return failed();
+        };
+        return match writer.connections(actor, owner) {
+            Ok((observed_at, held)) => reply(200, listing(observed_at, held)),
+            Err(Error::Denied) => denied(),
+            Err(_) => failed(),
+        };
+    }
     if method != "POST" {
         return denied();
     }
@@ -166,5 +191,69 @@ pub(super) fn serve(
         Err(Error::Recorded) => error(409, "request already recorded"),
         Err(Error::Conflict | Error::Full) => error(409, "project connection conflict"),
         Err(Error::Unavailable) => failed(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn listing_is_a_strict_read_for_linked_runners() {
+        let account = |role, owner: Option<&str>| Account {
+            role,
+            kind: "service".into(),
+            quota: 1,
+            compute_owner: owner.map(String::from),
+            compute_network: None,
+            grant: None,
+        };
+        let mut roster = Roster::new();
+        roster.insert("worker".into(), account(Role::Runner, Some("alice")));
+        roster.insert("unlinked".into(), account(Role::Runner, None));
+        roster.insert("alice".into(), account(Role::Member, None));
+        let roster = Arc::new(roster);
+        let send = |actor: &str, uri: &str, header: Option<(&str, &str)>, body: &str| {
+            let mut request = Request::builder().uri(uri).method("GET");
+            if let Some((k, v)) = header {
+                request = request.header(k, v);
+            }
+            let request = request
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::copy_from_slice(body.as_bytes())))
+                .unwrap();
+            handle(
+                Arc::new(super::super::tests::isolated_hub()),
+                actor.into(),
+                roster.clone(),
+                request,
+            )
+        };
+        let key = ("idempotency-key", "0123456789abcdef0123456789abcdef");
+        let origin = ("origin", "https://example.invalid");
+        for (actor, uri, header, body, expected) in [
+            ("unlinked", PATH, None, "", 403),
+            ("alice", PATH, None, "", 403),
+            ("worker", "/v1/compute/connections?name=a", None, "", 400),
+            ("worker", PATH, Some(origin), "", 400),
+            ("worker", PATH, Some(key), "", 400),
+            ("worker", PATH, None, "{}", 400),
+            // No readable ledger fails closed, never an empty listing.
+            ("worker", PATH, None, "", 503),
+        ] {
+            let status = send(actor, uri, header, body).await.unwrap().status();
+            assert_eq!(status, expected, "{actor} {uri} {header:?} {body}");
+        }
+        let held = pg::connections::Held {
+            name: "app".into(),
+            revision: 2,
+            rules: vec![],
+            expires_at: 9,
+            confirmed: false,
+        };
+        assert_eq!(
+            listing(7, vec![held]),
+            json!({"observed_at":7,"connections":[{"name":"app","revision":2,
+                "rules":[],"expires_at":9,"state":"unconfirmed"}]})
+        );
     }
 }

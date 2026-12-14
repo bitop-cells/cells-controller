@@ -2,7 +2,7 @@
 //! against the isolated PostgreSQL ledger. A second `Writer` on its own
 //! session stands in for a restarted controller.
 use super::super::{Launch, Writer, claim, db_error, finish, tasks};
-use super::{Error, held};
+use super::{Error, Held, held};
 use cells_core::project::{
     Member, Project, ProjectChange,
     network::{Endpoint, Policy, Rule},
@@ -87,6 +87,16 @@ fn is_held(w: &Writer) -> bool {
     let mut tx = db.transaction().unwrap();
     held(&mut tx, RUNNER, OWNER, NAME).unwrap()
 }
+/// The single listed grant of the namespace, if any.
+fn listed(w: &Writer) -> Option<Held> {
+    let (at, mut all) = w.connections(RUNNER, OWNER).unwrap();
+    assert!(at.abs_diff(w.connection_time().unwrap()) <= 1);
+    assert!(all.len() <= 1);
+    all.pop()
+}
+fn tamper(w: &Writer, sql: &str, open: &str) {
+    w.0.lock().unwrap().execute(sql, &[&open]).unwrap();
+}
 fn current(w: &Writer) -> Project {
     w.projects(RUNNER, OWNER)
         .unwrap()
@@ -154,11 +164,25 @@ pub(super) fn hold_recovery(writer: &Writer) {
         HOST
     );
     let drift = set(1, vec![member("web", 1), member("db", 3)]);
+    assert_eq!(listed(writer), None);
 
     // A. The open commits its hold, then the reply and the controller are lost.
     writer.reserve_connection(&key(1), &p).unwrap();
     let fresh = reconnect(writer);
     assert_eq!(state(&fresh, &key(1)).as_deref(), Some("dispatched"));
+    // The restarted controller lists the receipt as unconfirmed, scoped to
+    // its own runner and owner only.
+    let lost = Held {
+        name: NAME.into(),
+        revision: 1,
+        rules: p.rules.clone(),
+        expires_at: p.expires_at,
+        confirmed: false,
+    };
+    assert_eq!(listed(&fresh), Some(lost));
+    assert!(fresh.connections(OTHER, OWNER).unwrap().1.is_empty());
+    assert!(fresh.connections(RUNNER, "hc-else").unwrap().1.is_empty());
+    assert_eq!(fresh.connections(OWNER, OWNER), Err(Error::Denied));
     // A restarted controller neither replays the open nor opens a second one,
     // and a refused open leaves no intent behind.
     assert_eq!(fresh.reserve_connection(&key(1), &p), Err(Error::Recorded));
@@ -219,6 +243,7 @@ pub(super) fn hold_recovery(writer: &Writer) {
         .unwrap();
     assert_eq!(closed_by(writer, &key(1)), Some(key(6)));
     assert!(!is_held(writer));
+    assert_eq!(listed(writer), None);
     // A stale confirmation of the first withdrawal cannot re-close the open,
     // and a finish with the wrong verb or a second finish is refused.
     assert_eq!(
@@ -255,6 +280,49 @@ pub(super) fn hold_recovery(writer: &Writer) {
     // B. Withdrawal survives roster drift under an active hold.
     writer.reserve_connection(&key(8), &p).unwrap();
     writer.finish_connection(&key(8), None, true).unwrap();
+    assert!(listed(writer).unwrap().confirmed);
+    // Malformed or misbound rows fail the whole read closed.
+    let set_issued = |at: u64| {
+        writer.0.lock().unwrap().execute(
+            "UPDATE project_connections SET policy=jsonb_set(policy,'{issued_at}',to_jsonb($2::bigint)) WHERE request_id=$1",
+            &[&key(8), &(at as i64)],
+        ).unwrap();
+    };
+    set_issued(p.expires_at - 1);
+    assert_eq!(writer.connections(RUNNER, OWNER), Err(Error::Unavailable));
+    set_issued(p.issued_at);
+    for (bad, undo) in [
+        (
+            "UPDATE project_connections SET policy=jsonb_set(policy,'{runner}','\"hc-other\"') WHERE request_id=$1",
+            "UPDATE project_connections SET policy=jsonb_set(policy,'{runner}','\"hc-runner\"') WHERE request_id=$1",
+        ),
+        (
+            "UPDATE project_connections SET host='hc-elsewhere' WHERE request_id=$1",
+            "UPDATE project_connections SET host='hc-host' WHERE request_id=$1",
+        ),
+        (
+            "UPDATE project_connections SET expires_at=expires_at+interval '1 second' WHERE request_id=$1",
+            "UPDATE project_connections SET expires_at=expires_at-interval '1 second' WHERE request_id=$1",
+        ),
+        (
+            "UPDATE operations SET verb='project-close' WHERE request_id=$1",
+            "UPDATE operations SET verb='project-open' WHERE request_id=$1",
+        ),
+    ] {
+        tamper(writer, bad, &key(8));
+        assert_eq!(
+            writer.connections(RUNNER, OWNER),
+            Err(Error::Unavailable),
+            "{bad}"
+        );
+        tamper(writer, undo, &key(8));
+    }
+    // A record whose project is not at its revision is not listed.
+    let bump = "UPDATE projects SET revision=revision+$1::text::bigint WHERE actor='hc-runner'";
+    tamper(writer, bump, "1");
+    assert_eq!(listed(writer), None);
+    tamper(writer, bump, "-1");
+    assert!(listed(writer).unwrap().confirmed);
     writer
         .0
         .lock()
@@ -266,6 +334,8 @@ pub(super) fn hold_recovery(writer: &Writer) {
         .unwrap();
     assert_eq!(writer.project_network_current(RUNNER, OWNER, &p), Ok(false));
     assert!(writer.connection_host(RUNNER, OWNER, &project).is_err());
+    // Still discoverable after a member release, so it can be withdrawn.
+    assert!(listed(writer).unwrap().confirmed);
     assert_eq!(
         writer.reserve_disconnect(&key(9), RUNNER, OWNER, NAME, 1),
         Ok((key(8), HOST.into()))
@@ -275,6 +345,7 @@ pub(super) fn hold_recovery(writer: &Writer) {
         .finish_connection(&key(9), Some(&key(8)), false)
         .unwrap();
     assert_eq!(state(writer, &key(9)).as_deref(), Some("unconfirmed"));
+    assert!(listed(writer).unwrap().confirmed);
     assert_eq!(
         writer.change_project(RUNNER, OWNER, &key(10), &drift),
         Err(Error::Conflict)
@@ -286,6 +357,7 @@ pub(super) fn hold_recovery(writer: &Writer) {
     writer
         .finish_connection(&key(11), Some(&open), true)
         .unwrap();
+    assert_eq!(listed(writer), None);
     writer
         .change_project(RUNNER, OWNER, &key(10), &drift)
         .unwrap();
@@ -301,8 +373,13 @@ pub(super) fn hold_recovery(writer: &Writer) {
     let after = set(2, vec![member("web", 1), member("api", 3)]);
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut in_margin = false;
+    let mut hidden_while_held = false;
     loop {
         assert!(Instant::now() < deadline, "hold never released");
+        // Listed only before the actual expiry, without the margin.
+        let (at, all) = writer.connections(RUNNER, OWNER).unwrap();
+        assert_eq!(all.len(), usize::from(at < p.expires_at), "at {at}");
+        hidden_while_held |= all.is_empty() && is_held(writer);
         let before = writer.connection_time().unwrap();
         match writer.change_project(RUNNER, OWNER, &key(13), &after) {
             Err(Error::Conflict) => {
@@ -323,6 +400,7 @@ pub(super) fn hold_recovery(writer: &Writer) {
         in_margin,
         "the margin after the worker deadline still holds"
     );
+    assert!(hidden_while_held, "expired grants are not listed");
     assert!(!is_held(writer));
     assert_eq!(current(writer).revision, 3);
     // An expired hold is not withdrawable; a late finish of the lost open

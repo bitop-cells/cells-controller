@@ -176,6 +176,16 @@ For an urgent cutoff remove the worker opt-in file or stop a member.
 Withdrawing only a runner approval leaves existing grants until cutoff or
 expiry.
 
+`GET /v1/compute/connections` takes no key, body or query and lists, from
+one read-only primary snapshot without worker calls, the caller's unclosed
+grants before their recorded expiry for its owner and each project's
+current revision, sorted by name: `{observed_at, connections: [{name,
+revision, rules, expires_at, state}]}`. `confirmed` means the worker
+acknowledged the open; `unconfirmed` is a receipt only. Neither proves the
+grant is live. It needs no current member or approval, so a grant held
+after a stop or release can still be found and withdrawn. Any malformed or
+misbound record fails the whole read.
+
 ### Network project rollout and rollback
 
 Deploy workers and `cells-core` with project network support first, then

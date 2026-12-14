@@ -5,9 +5,23 @@ use super::{
     projects::{self, Error},
     sandboxes,
 };
-use cells_core::project::{Project, network::Policy};
+use cells_core::project::{
+    Project,
+    network::{Policy, Rule},
+};
 use postgres::Transaction;
 type Result<T> = std::result::Result<T, Error>;
+
+/// One recorded, unclosed, unexpired grant. `confirmed` means the worker
+/// acknowledged the open, not that the grant is live now.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Held {
+    pub name: String,
+    pub revision: u64,
+    pub rules: Vec<Rule>,
+    pub expires_at: u64,
+    pub confirmed: bool,
+}
 
 pub(super) fn held(tx: &mut Transaction<'_>, actor: &str, owner: &str, name: &str) -> Result<bool> {
     // Include a clock-skew margin after the worker's hard deadline.
@@ -121,6 +135,89 @@ impl Writer {
         tx.commit()?;
         Ok(())
     }
+    /// Grants a withdrawal can still target, as of one primary clock reading.
+    /// No member or approval requirement, so a held grant stays discoverable
+    /// after a stop or release. One read-only snapshot; any malformed row
+    /// fails the whole read.
+    pub fn connections(&self, actor: &str, owner: &str) -> Result<(u64, Vec<Held>)> {
+        projects::namespace(actor, owner)?;
+        let read = |tx: &mut Transaction<'_>| -> Result<(u64, Vec<Held>)> {
+            let now: i64 = tx
+                .query_one(
+                    "SELECT floor(extract(epoch FROM clock_timestamp()))::bigint",
+                    &[],
+                )?
+                .try_get(0)?;
+            let limit = i64::try_from(projects::LIMIT + 1).map_err(|_| Error::Unavailable)?;
+            // Whole-second expiries: expires_at > floor(now) iff > now.
+            let rows = tx.query(
+                "SELECT c.name,c.revision,c.host,c.policy::text,
+                 floor(extract(epoch FROM c.expires_at))::bigint,
+                 extract(epoch FROM c.expires_at)=floor(extract(epoch FROM c.expires_at)),
+                 o.verb,o.actor,o.state
+                 FROM project_connections c
+                 JOIN projects p ON p.actor=c.actor AND p.owner=c.owner AND p.name=c.name
+                  AND p.retired_at IS NULL AND p.revision=c.revision
+                 JOIN operations o ON o.request_id=c.request_id
+                 WHERE c.actor=$1 AND c.owner=$2 AND c.closed_by IS NULL
+                  AND c.expires_at > to_timestamp($3::bigint)
+                 ORDER BY c.name COLLATE \"C\" LIMIT $4",
+                &[&actor, &owner, &now, &limit],
+            )?;
+            if rows.len() > projects::LIMIT {
+                return Err(Error::Unavailable);
+            }
+            let now = u64::try_from(now).map_err(|_| Error::Unavailable)?;
+            let mut out: Vec<Held> = Vec::new();
+            for row in &rows {
+                let name: String = row.try_get(0)?;
+                let revision =
+                    u64::try_from(row.try_get::<_, i64>(1)?).map_err(|_| Error::Unavailable)?;
+                let host: String = row.try_get(2)?;
+                let p: Policy = serde_json::from_str(&row.try_get::<_, String>(3)?)
+                    .map_err(|_| Error::Unavailable)?;
+                let expires_at =
+                    u64::try_from(row.try_get::<_, i64>(4)?).map_err(|_| Error::Unavailable)?;
+                let whole: bool = row.try_get(5)?;
+                let (verb, by, state): (String, String, String) =
+                    (row.try_get(6)?, row.try_get(7)?, row.try_get(8)?);
+                let confirmed = match state.as_str() {
+                    "ok" => true,
+                    "dispatched" | "unconfirmed" => false,
+                    _ => return Err(Error::Unavailable),
+                };
+                if !whole
+                    || !p.valid()
+                    || p.issued_at > now
+                    || p.runner != actor
+                    || p.owner != owner
+                    || p.project.name != name
+                    || p.project.revision != revision
+                    || p.expires_at != expires_at
+                    || expires_at <= now
+                    || !cells_core::compute::label(&host)
+                    || !p.endpoints.iter().all(|e| e.host == host)
+                    || verb != "project-open"
+                    || by != actor
+                    || out.last().is_some_and(|h| h.name >= name)
+                {
+                    return Err(Error::Unavailable);
+                }
+                out.push(Held {
+                    name,
+                    revision,
+                    rules: p.rules,
+                    expires_at,
+                    confirmed,
+                });
+            }
+            Ok((now, out))
+        };
+        self.1
+            .snapshot(|tx| read(tx).map_err(|_| super::tasks::Error::Unavailable))
+            .map_err(|_| Error::Unavailable)
+    }
+
     pub fn reserve_disconnect(
         &self,
         key: &str,
@@ -203,6 +300,17 @@ pub(super) fn test_receipts(writer: &Writer, p: &Policy) {
         Err(Error::Conflict)
     );
     writer.finish_connection(&key(1), None, false).unwrap();
+    let (_, listed) = writer.connections(a, o).unwrap();
+    assert_eq!(
+        listed,
+        vec![Held {
+            name: name.clone(),
+            revision,
+            rules: p.rules.clone(),
+            expires_at: p.expires_at,
+            confirmed: false,
+        }]
+    );
     assert_eq!(writer.reserve_connection(&key(1), p), Err(Error::Recorded));
     assert_eq!(writer.reserve_connection(&key(3), p), Err(Error::Conflict));
     assert_eq!(
