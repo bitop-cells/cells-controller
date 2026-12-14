@@ -197,16 +197,24 @@ fn stream(dir: PathBuf, mut cursor: i64) -> Answer {
         .unwrap()
 }
 fn private_task_run(start: bool, arch: Option<&Value>, spec: &Launch) -> bool {
-    start && arch.is_none_or(|a| a == "amd64") && spec.network == "private" && runner_size(spec)
+    start
+        && arch.is_none_or(|a| a == "amd64")
+        && spec.network == "private"
+        && runner_size(spec)
+        && spec.lease_seconds <= 3600
+}
+fn extended_task_run(start: bool, arch: Option<&Value>, spec: &Launch) -> bool {
+    start
+        && arch.is_none_or(|a| a == "amd64")
+        && spec.network == "none"
+        && runner_size(spec)
+        && (3601..=7200).contains(&spec.lease_seconds)
 }
 fn runner_allowed(spec: &Launch) -> bool {
-    runner_size(spec) && spec.network == "none"
+    runner_size(spec) && spec.network == "none" && spec.lease_seconds <= 3600
 }
 fn runner_size(spec: &Launch) -> bool {
-    spec.resources.vcpu <= 1
-        && spec.resources.memory_mib <= 1024
-        && spec.resources.scratch_gib <= 4
-        && spec.lease_seconds <= 3600
+    spec.resources.vcpu <= 1 && spec.resources.memory_mib <= 1024 && spec.resources.scratch_gib <= 4
 }
 
 fn preview(hub: &Hub, actor: &str, account: &Account, key: Option<&str>, body: Value) -> Answer {
@@ -371,10 +379,14 @@ fn route(
             let (Some(g), Some(writer)) = (&account.grant, &hub.writer) else {
                 return denied();
             };
-            if !private_task_run(start, obj.get("arch"), &spec) {
+            let authorized = if private_task_run(start, obj.get("arch"), &spec) {
+                writer.private_launch(g, key, &spec)
+            } else if extended_task_run(start, obj.get("arch"), &spec) {
+                writer.extended_launch(g, key, &spec)
+            } else {
                 return denied();
-            }
-            match writer.private_launch(g, key, &spec) {
+            };
+            match authorized {
                 Ok(true) => (),
                 Ok(false) => return denied(),
                 Err(_) => return failed(),
@@ -845,6 +857,35 @@ mod tests {
         let mut large = spec;
         large.resources.vcpu = 2;
         assert!(!private_task_run(true, None, &large));
+    }
+
+    #[test]
+    fn extended_task_requires_an_offline_immediate_amd64_run() {
+        let mut spec = Launch::parse(
+            "job-123",
+            &["--network", "none", "--class", "micro", "--ttl", "7200"],
+        )
+        .unwrap();
+        assert!(!runner_allowed(&spec));
+        assert!(!extended_task_run(false, None, &spec));
+        assert!(!extended_task_run(true, Some(&json!("arm64")), &spec));
+        assert!(extended_task_run(true, Some(&json!("amd64")), &spec));
+        for ttl in [3600, 3601, 7200, 7201] {
+            spec.lease_seconds = ttl;
+            assert_eq!(
+                extended_task_run(true, None, &spec),
+                matches!(ttl, 3601 | 7200)
+            );
+        }
+        spec.lease_seconds = 7200;
+        spec.resources.vcpu = 2;
+        assert!(!extended_task_run(true, None, &spec));
+        spec.resources.vcpu = 1;
+        for net in ["private", "packages"] {
+            spec.network = net.into();
+            assert!(!extended_task_run(true, None, &spec));
+            assert!(!private_task_run(true, None, &spec));
+        }
     }
 
     #[test]

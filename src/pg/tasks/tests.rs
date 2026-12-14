@@ -1,6 +1,8 @@
 use super::*;
 use std::sync::Arc;
 
+mod extended;
+
 pub(crate) fn test_task_history(writer: &Writer) {
     let mut g: Grant = parse(
         json!({"owner":"nick","agent":"codex","expires_at":4102444800_i64,"plan":{
@@ -450,6 +452,7 @@ pub(crate) fn test_task_history(writer: &Writer) {
         writer.task(Access::Agent(&g), "GET", &[], None, json!({})),
         Err(Error::Denied)
     );
+    extended::exercise(writer);
 }
 
 fn service_grant() -> Grant {

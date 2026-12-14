@@ -28,15 +28,33 @@ pub(super) const FENCE: &str = "a.name='job-' || left(t.run_key,12) AND p.starte
     AND NOT pg_is_in_recovery()";
 
 impl Writer {
-    /// The private network exception requires the executor's journaled run
-    /// key, the original resources and the normal generated job name.
     pub fn private_launch(&self, g: &Grant, key: &str, spec: &Launch) -> Result<bool> {
-        if !id(key)
-            || g.plan.service_port != Some(PORT)
-            || !g.active()
+        if g.plan.service_port != Some(PORT)
+            || g.plan.max_lease_seconds.is_some()
+            || spec.lease_seconds > 3600
             || spec.network != "private"
-            || spec.name != format!("job-{}", &key[..12])
         {
+            return Ok(false);
+        }
+        self.journaled_launch(g, key, spec, 0)
+    }
+
+    pub fn extended_launch(&self, g: &Grant, key: &str, spec: &Launch) -> Result<bool> {
+        if g.plan.max_lease_seconds != Some(7200)
+            || g.plan.service_port.is_some()
+            || !(3601..=7200).contains(&spec.lease_seconds)
+            || spec.network != "none"
+        {
+            return Ok(false);
+        }
+        self.journaled_launch(g, key, spec, i64::from(spec.lease_seconds))
+    }
+
+    /// Both exceptions require the executor's journaled run key, the exact
+    /// submitted resources and the normal generated job name. A long launch
+    /// must still fit after the claim, even if the grant has since changed.
+    fn journaled_launch(&self, g: &Grant, key: &str, spec: &Launch, required: i64) -> Result<bool> {
+        if !id(key) || !g.active() || spec.name != format!("job-{}", &key[..12]) {
             return Ok(false);
         }
         let mut db = self.0.lock().map_err(|_| Error::Unavailable)?;
@@ -44,15 +62,25 @@ impl Writer {
         let row = db.query_opt(
             "SELECT resources::text FROM tasks WHERE run_key=$1 AND owner_id=$2 AND agent=$3
              AND runner=$4 AND plan_sha256=$5 AND state='running' AND cooperative
-             AND NOT cancel_requested AND expires_at>clock_timestamp() AND deadline>clock_timestamp()
+             AND NOT cancel_requested AND deadline IS NOT NULL
+             AND least(expires_at,deadline,to_timestamp($6::bigint))>
+                 clock_timestamp()+$7::bigint*interval '1 second'
              AND NOT pg_is_in_recovery()",
-            &[&key, &g.owner, &g.agent, &g.plan.runner, &g.plan.plan_sha256],
+            &[
+                &key,
+                &g.owner,
+                &g.agent,
+                &g.plan.runner,
+                &g.plan.plan_sha256,
+                &g.expires_at,
+                &required,
+            ],
         )?;
         let Some(row) = row else { return Ok(false) };
         let input: Preview = serde_json::from_str(row.get(0)).map_err(|_| Error::Unavailable)?;
         let mut expected = input.launch().map_err(|_| Error::Invalid)?;
         expected.name = spec.name.clone();
-        expected.network = "private".into();
+        expected.network.clone_from(&spec.network);
         Ok(&expected == spec)
     }
 

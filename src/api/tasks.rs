@@ -35,9 +35,14 @@ pub(super) fn identity(account: &Account, actor: &str) -> Answer {
         Role::Member => me["task_owner"] = json!(actor),
         Role::Runner => {
             me["file_transfer"] = json!("chunks-v1");
-            if account.grant.is_some() {
+            if let Some(g) = &account.grant {
                 me["task_worker"] = json!(true);
                 me["cooperative_cancel"] = json!(true);
+                if let Some(limit) = g.plan.max_lease_seconds
+                    && g.active()
+                {
+                    me["max_lease_seconds"] = json!(limit);
+                }
             }
         }
         Role::Submitter => {
@@ -128,6 +133,39 @@ mod tests {
             "plan_sha256":"b".repeat(64),"service_port":8080}
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_active_extended_workers_discover_the_extra_lease_budget() {
+        for (limit, expires_at, advertised) in [
+            (None, 4102444800_i64, false),
+            (Some(7200), 4102444800, true),
+            (Some(7200), 1, false),
+        ] {
+            let mut g = service_grant();
+            g.plan.service_port = None;
+            g.plan.max_lease_seconds = limit;
+            g.expires_at = expires_at;
+            let account = Account {
+                role: Role::Runner,
+                kind: "service".into(),
+                quota: 1,
+                grant: Some(Arc::new(g)),
+            };
+            let body = identity(&account, "runner")
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes();
+            let me: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(me["cooperative_cancel"], true);
+            assert_eq!(
+                me.get("max_lease_seconds"),
+                advertised.then_some(&json!(7200))
+            );
+            assert!(me.get("task_plan").is_none());
+        }
     }
 
     #[test]
