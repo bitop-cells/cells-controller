@@ -587,14 +587,22 @@ fn dispatch(
                     result["task_owner"] = json!(owner);
                     Ok(result)
                 }
-                Access::Agent(g) => read(
-                    tx,
-                    &g.owner,
-                    Some(&g.agent),
-                    Some(&g.plan.plan_sha256),
-                    task,
-                    before,
-                ),
+                Access::Agent(g) => {
+                    let mut result = read(
+                        tx,
+                        &g.owner,
+                        Some(&g.agent),
+                        Some(&g.plan.plan_sha256),
+                        task,
+                        before,
+                    )?;
+                    if let Some(task) = task
+                        && let Some(service) = inventory::detail(tx, g, task)?
+                    {
+                        result["service"] = service;
+                    }
+                    Ok(result)
+                }
                 _ => unreachable!(),
             }
         }
