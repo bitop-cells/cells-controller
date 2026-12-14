@@ -3,6 +3,7 @@
 mod sandboxes;
 pub mod tasks;
 mod upload;
+pub use sandboxes::{WORKSPACE_AGENT_LIMIT, WorkspaceAgent};
 pub const TRANSFER_CHUNK: usize = 49152;
 use postgres::{Client, config::SslMode};
 use rustls::{
@@ -234,8 +235,20 @@ pub fn activity(dir: &Path, cursor: i64) -> io::Result<Vec<Value>> {
     let rows=connect(dir)?.query("SELECT cursor,extract(epoch from recorded_at)::bigint,request_id,actor,verb,host,cell_id,state FROM activity WHERE cursor>$1 ORDER BY cursor LIMIT 100",&[&cursor]).map_err(db_error)?;
     Ok(rows.iter().map(|r|json!({"cursor":r.get::<_,i64>(0),"at":r.get::<_,i64>(1),"request_id":r.get::<_,String>(2),"actor":r.get::<_,String>(3),"verb":r.get::<_,String>(4),"host":r.get::<_,Option<String>>(5),"id":r.get::<_,Option<String>>(6),"state":r.get::<_,String>(7)})).collect())
 }
-const COUNT_ACTIVE: &str =
-    "SELECT count(*),NOT pg_is_in_recovery() FROM ownership WHERE actor=$1 AND released_at IS NULL";
+macro_rules! active_ownership {
+    () => {
+        "released_at IS NULL"
+    };
+}
+const COUNT_ACTIVE: &str = concat!(
+    "SELECT count(*),NOT pg_is_in_recovery() FROM ownership WHERE actor=$1 AND ",
+    active_ownership!()
+);
+pub(super) const COUNT_ACTIVE_ACTORS: &str = concat!(
+    "SELECT actor,count(*) FROM ownership WHERE actor=ANY($1::text[]) AND ",
+    active_ownership!(),
+    " GROUP BY actor"
+);
 
 fn claim(
     db: &mut Client,
@@ -692,6 +705,8 @@ mod tests {
         assert!(lookup(actor, &put).is_none());
         tasks::test_task_history(&writer);
         tasks::test_task_service(&writer);
-        sandboxes::test_sandboxes(&writer, Ledger(listing));
+        let mut ledger = Ledger(listing);
+        sandboxes::test_sandboxes(&writer, &mut ledger);
+        sandboxes::test_workspace(&writer, &mut ledger);
     }
 }

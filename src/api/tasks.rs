@@ -150,6 +150,7 @@ mod tests {
                 role: Role::Runner,
                 kind: "service".into(),
                 quota: 1,
+                compute_owner: None,
                 grant: Some(Arc::new(g)),
             };
             let body = identity(&account, "runner")
@@ -199,6 +200,7 @@ mod tests {
                         role,
                         kind: "service".into(),
                         quota,
+                        compute_owner: None,
                         grant: Some(g.clone()),
                     },
                 );

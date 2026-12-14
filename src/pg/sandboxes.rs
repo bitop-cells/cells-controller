@@ -1,12 +1,55 @@
-//! A dedicated service runner's own recorded sandboxes. One read-only snapshot:
-//! no worker call, no ledger row and no host or address in the result. This is
-//! a list of current assignments, not their status.
-use super::{Writer, cell_id, id, tasks::Error};
+//! Dedicated service runner sandboxes and member workspace inventory.
+//! One read-only snapshot: no worker call, no ledger row and no host or
+//! address in the result. This is a list of current assignments, not their status.
+use super::{COUNT_ACTIVE_ACTORS, Writer, cell_id, id, tasks::Error};
+use cells_core::compute::label;
+use postgres::Transaction;
+use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The largest runner quota. More live rows than this is never a valid ledger.
 pub const LIMIT: usize = 8;
+
+/// Roster ceiling for accounts, and therefore for owned runners in one workspace.
+pub const WORKSPACE_AGENT_LIMIT: usize = 32;
+
+/// An explicitly owned dedicated service runner selected from the roster.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceAgent {
+    pub name: String,
+    pub quota: u16,
+}
+
+struct OwnedCell {
+    actor: String,
+    id: String,
+    name: String,
+    request_id: String,
+    created_at: i64,
+}
+
+#[derive(Serialize)]
+struct Workspace {
+    task_owner: String,
+    observed_at: i64,
+    agents: Vec<WorkspaceAgentView>,
+}
+
+#[derive(Serialize)]
+struct WorkspaceAgentView {
+    name: String,
+    quota: u16,
+    used: i64,
+    cells: Vec<WorkspaceCell>,
+}
+
+#[derive(Serialize)]
+struct WorkspaceCell {
+    id: String,
+    name: String,
+    created_at: i64,
+}
 
 /// The launch name is derived from its idempotency key, never chosen later.
 fn name_for(key: &str) -> String {
@@ -16,46 +59,161 @@ fn name_for(key: &str) -> String {
 // Every join is an equality on the same Cell, host and original key, so a
 // later reservation of the name, a reassigned ID or a released ownership
 // cannot be attributed to this actor.
-const OWNED: &str = "SELECT a.id,a.name,p.request_id FROM ownership o
+const OWNED: &str = "SELECT o.actor,a.id,a.name,p.request_id,
+        floor(extract(epoch FROM p.started_at))::bigint FROM ownership o
     JOIN operations p ON p.request_id=o.request_id AND p.actor=o.actor
         AND p.verb IN ('create','run') AND p.state='ok'
         AND p.cell_id=o.cell_id AND p.host=o.host
     JOIN assignments a ON a.id=o.cell_id AND a.host=o.host
-    WHERE o.actor=$1 AND o.released_at IS NULL AND o.cell_id IS NOT NULL
+    WHERE o.actor=ANY($1::text[]) AND o.released_at IS NULL AND o.cell_id IS NOT NULL
         AND a.name='sandbox-' || left(p.request_id,12)
-    ORDER BY a.id COLLATE \"C\" LIMIT $2";
+    ORDER BY o.actor COLLATE \"C\", a.id COLLATE \"C\" LIMIT $2";
+
+fn query_owned(tx: &mut Transaction<'_>, actors: &[&str]) -> Result<Vec<OwnedCell>, Error> {
+    if actors.is_empty() {
+        return Ok(Vec::new());
+    }
+    if actors.len() > WORKSPACE_AGENT_LIMIT {
+        return Err(Error::Unavailable);
+    }
+    let max_rows = actors.len().checked_mul(LIMIT).ok_or(Error::Unavailable)?;
+    let query_limit = i64::try_from(max_rows.checked_add(1).ok_or(Error::Unavailable)?)
+        .map_err(|_| Error::Unavailable)?;
+    let rows = tx.query(OWNED, &[&actors, &query_limit])?;
+    if rows.len() > max_rows {
+        return Err(Error::Unavailable);
+    }
+    let allowed: BTreeSet<&str> = actors.iter().copied().collect();
+    let (mut ids, mut names, mut keys) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let mut per_actor: BTreeMap<String, usize> = BTreeMap::new();
+    let mut cells = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let actor: String = row.try_get(0).map_err(|_| Error::Unavailable)?;
+        let cell: String = row.try_get(1).map_err(|_| Error::Unavailable)?;
+        let name: String = row.try_get(2).map_err(|_| Error::Unavailable)?;
+        let key: String = row.try_get(3).map_err(|_| Error::Unavailable)?;
+        let created_at: i64 = row.try_get(4).map_err(|_| Error::Unavailable)?;
+        if !allowed.contains(actor.as_str())
+            || !cell_id(&cell)
+            || !id(&key)
+            || name != name_for(&key)
+            || created_at < 0
+            || !ids.insert(cell.clone())
+            || !names.insert(name.clone())
+            || !keys.insert(key.clone())
+        {
+            return Err(Error::Unavailable);
+        }
+        let count = per_actor.entry(actor.clone()).or_insert(0);
+        *count += 1;
+        if *count > LIMIT {
+            return Err(Error::Unavailable);
+        }
+        cells.push(OwnedCell {
+            actor,
+            id: cell,
+            name,
+            request_id: key,
+            created_at,
+        });
+    }
+    Ok(cells)
+}
 
 impl Writer {
     /// The caller has already established a dedicated service runner. The
     /// result is complete or the call fails.
     pub fn sandboxes(&self, actor: &str) -> Result<Value, Error> {
         self.1.snapshot(|tx| {
-            let rows = tx.query(OWNED, &[&actor, &(LIMIT as i64 + 1)])?;
-            if rows.len() > LIMIT {
+            let cells = query_owned(tx, &[actor])?
+                .into_iter()
+                .map(|c| json!({"id":c.id,"name":c.name,"request_id":c.request_id}))
+                .collect::<Vec<_>>();
+            Ok(json!({ "cells": cells }))
+        })
+    }
+
+    /// The caller has already authenticated a Member and resolved its
+    /// explicitly owned dedicated service runners from the roster. One
+    /// read-only snapshot returns all owned runners (even empty) or fails closed.
+    pub fn workspace(&self, owner: &str, agents: &[WorkspaceAgent]) -> Result<Value, Error> {
+        if !label(owner) || owner == "operator" || agents.len() > WORKSPACE_AGENT_LIMIT {
+            return Err(Error::Unavailable);
+        }
+        let mut ordered: BTreeMap<&str, u16> = BTreeMap::new();
+        for agent in agents {
+            if !label(&agent.name)
+                || agent.name == "operator"
+                || agent.name == owner
+                || !(1..=LIMIT as u16).contains(&agent.quota)
+                || ordered.insert(agent.name.as_str(), agent.quota).is_some()
+            {
                 return Err(Error::Unavailable);
             }
-            let (mut ids, mut names) = (BTreeSet::new(), BTreeSet::new());
-            let mut cells = Vec::with_capacity(rows.len());
-            for row in &rows {
-                let (cell, name, key): (String, String, String) =
-                    (row.get(0), row.get(1), row.get(2));
-                if !cell_id(&cell)
-                    || !id(&key)
-                    || name != name_for(&key)
-                    || !ids.insert(cell.clone())
-                    || !names.insert(name.clone())
-                {
+        }
+        let names: Vec<&str> = ordered.keys().copied().collect();
+        self.1.snapshot(|tx| {
+            let observed_at: i64 = tx
+                .query_one(
+                    "SELECT floor(extract(epoch FROM clock_timestamp()))::bigint",
+                    &[],
+                )?
+                .try_get(0)
+                .map_err(|_| Error::Unavailable)?;
+            if observed_at < 0 {
+                return Err(Error::Unavailable);
+            }
+            let mut counts: BTreeMap<String, i64> = BTreeMap::new();
+            let mut by_actor: BTreeMap<String, Vec<WorkspaceCell>> = BTreeMap::new();
+            if !names.is_empty() {
+                for row in tx.query(COUNT_ACTIVE_ACTORS, &[&names])? {
+                    let actor: String = row.try_get(0).map_err(|_| Error::Unavailable)?;
+                    let used: i64 = row.try_get(1).map_err(|_| Error::Unavailable)?;
+                    if !ordered.contains_key(actor.as_str())
+                        || used < 0
+                        || counts.insert(actor, used).is_some()
+                    {
+                        return Err(Error::Unavailable);
+                    }
+                }
+                for cell in query_owned(tx, &names)? {
+                    by_actor.entry(cell.actor).or_default().push(WorkspaceCell {
+                        id: cell.id,
+                        name: cell.name,
+                        created_at: cell.created_at,
+                    });
+                }
+            }
+            let mut out = Vec::with_capacity(ordered.len());
+            for (name, quota) in ordered {
+                let mut cells = by_actor.remove(name).unwrap_or_default();
+                cells.sort_by(|a, b| a.id.cmp(&b.id));
+                let used = counts.get(name).copied().unwrap_or(0);
+                if used < i64::try_from(cells.len()).map_err(|_| Error::Unavailable)? {
                     return Err(Error::Unavailable);
                 }
-                cells.push(json!({"id":cell,"name":name,"request_id":key}));
+                out.push(WorkspaceAgentView {
+                    name: name.to_owned(),
+                    quota,
+                    used,
+                    cells,
+                });
             }
-            Ok(json!({ "cells": cells }))
+            if !by_actor.is_empty() {
+                return Err(Error::Unavailable);
+            }
+            serde_json::to_value(Workspace {
+                task_owner: owner.to_owned(),
+                observed_at,
+                agents: out,
+            })
+            .map_err(|_| Error::Unavailable)
         })
     }
 }
 
 #[cfg(test)]
-pub(super) fn test_sandboxes(writer: &Writer, mut ledger: super::Ledger) {
+pub(super) fn test_sandboxes(writer: &Writer, ledger: &mut super::Ledger) {
     use super::{claim, finish};
     let list = |actor: &str| writer.sandboxes(actor);
     let operations = || -> i64 {
@@ -216,4 +374,394 @@ pub(super) fn test_sandboxes(writer: &Writer, mut ledger: super::Ledger) {
         launch("crowded", &k, Some(&c), &name_for(&k), "spare", true);
     }
     assert_eq!(list("crowded"), Err(Error::Unavailable));
+}
+
+#[cfg(test)]
+pub(super) fn test_workspace(writer: &Writer, ledger: &mut super::Ledger) {
+    use super::{claim, finish};
+    let agent = |name: &str, quota: u16| WorkspaceAgent {
+        name: name.into(),
+        quota,
+    };
+    let counts_before = || -> (i64, i64) {
+        let mut db = writer.0.lock().unwrap();
+        let ops: i64 = db
+            .query_one("SELECT count(*) FROM operations", &[])
+            .unwrap()
+            .get(0);
+        let act: i64 = db
+            .query_one("SELECT count(*) FROM activity", &[])
+            .unwrap()
+            .get(0);
+        (ops, act)
+    };
+    let key = |prefix: u64| format!("{prefix:012x}{}", "a".repeat(20));
+    let cell = |n: u64| format!("c-{n:032x}");
+    let launch = |actor: &str,
+                  verb: &str,
+                  k: &str,
+                  c: Option<&str>,
+                  name: &str,
+                  host: &str,
+                  ok: bool,
+                  release: bool,
+                  started_at: Option<f64>| {
+        let mut db = writer.0.lock().unwrap();
+        claim(&mut db, k, actor, 16, verb, None, None).unwrap();
+        if let Some(ts) = started_at {
+            db.execute(
+                "UPDATE operations SET started_at=to_timestamp($2) WHERE request_id=$1",
+                &[&k, &ts],
+            )
+            .unwrap();
+        }
+        if let Some(cid) = c {
+            db.execute(
+                "INSERT INTO assignments(name,host,id) VALUES ($1,$2,$3)",
+                &[&name, &host, &cid],
+            )
+            .unwrap();
+        }
+        let status = if ok { "ok" } else { "unconfirmed" };
+        finish(&mut db, k, Some(host), c, status, release, None).unwrap();
+    };
+    let keys_of =
+        |v: &Value| -> BTreeSet<String> { v.as_object().unwrap().keys().cloned().collect() };
+
+    // Unmapped member gets an empty agents array and exact keys without writing.
+    let before = counts_before();
+    let empty = writer.workspace("ws-carol", &[]).unwrap();
+    assert_eq!(counts_before(), before);
+    assert_eq!(
+        keys_of(&empty),
+        BTreeSet::from([
+            "agents".to_owned(),
+            "observed_at".to_owned(),
+            "task_owner".to_owned(),
+        ])
+    );
+    assert_eq!(empty["task_owner"], "ws-carol");
+    assert!(empty["observed_at"].as_i64().unwrap() > 1_700_000_000);
+    assert_eq!(empty["agents"], json!([]));
+
+    // Explicitly owned runners appear even when empty, sorted by principal name.
+    let alice_agents = [agent("ws-zeta", 4), agent("ws-alpha", 2)];
+    let initial = writer.workspace("ws-alice", &alice_agents).unwrap();
+    assert_eq!(
+        initial["agents"],
+        json!([
+            {"name":"ws-alpha","quota":2,"used":0,"cells":[]},
+            {"name":"ws-zeta","quota":4,"used":0,"cells":[]},
+        ])
+    );
+
+    // Record assigned successes out of ID order (both run and create) with
+    // fractional started_at timestamps to verify floor (not round).
+    let (k1, c1) = (key(0x2001), cell(0x2002));
+    let (k2, c2) = (key(0x2002), cell(0x2001));
+    launch(
+        "ws-alpha",
+        "run",
+        &k1,
+        Some(&c1),
+        &name_for(&k1),
+        "worker",
+        true,
+        false,
+        Some(1_700_000_123.95),
+    );
+    launch(
+        "ws-alpha",
+        "create",
+        &k2,
+        Some(&c2),
+        &name_for(&k2),
+        "worker",
+        true,
+        false,
+        Some(1_700_000_456.80),
+    );
+
+    // Pending intent, unconfirmed (even with bound ownership), and non-sandbox
+    // names all count toward `used` (same quota predicate), never `cells`.
+    let k_pending = key(0x2003);
+    {
+        let mut db = writer.0.lock().unwrap();
+        claim(&mut db, &k_pending, "ws-alpha", 16, "run", None, None).unwrap();
+    }
+    let (k_unconf, c_unconf) = (key(0x2004), cell(0x2004));
+    launch(
+        "ws-alpha",
+        "run",
+        &k_unconf,
+        Some(&c_unconf),
+        &name_for(&k_unconf),
+        "worker",
+        false,
+        false,
+        Some(1_700_000_500.0),
+    );
+    writer
+        .0
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE ownership SET cell_id=$2,host='worker' WHERE request_id=$1",
+            &[&k_unconf, &c_unconf],
+        )
+        .unwrap();
+    // Refused before allocation releases ownership: neither in `used` nor `cells`.
+    let k_refused = key(0x2005);
+    launch(
+        "ws-alpha",
+        "run",
+        &k_refused,
+        None,
+        &name_for(&k_refused),
+        "worker",
+        false,
+        true,
+        Some(1_700_000_501.0),
+    );
+    // A non-sandbox name is still an active ownership row, so counted in `used`.
+    let (k_job, c_job) = (key(0x2006), cell(0x2006));
+    launch(
+        "ws-alpha",
+        "run",
+        &k_job,
+        Some(&c_job),
+        &format!("job-{}", &k_job[..12]),
+        "worker",
+        true,
+        false,
+        Some(1_700_000_502.0),
+    );
+    // An assignment that moved hosts is not attributable in `cells`, still in `used`.
+    let (k_moved, c_moved) = (key(0x2007), cell(0x2007));
+    launch(
+        "ws-alpha",
+        "run",
+        &k_moved,
+        Some(&c_moved),
+        &name_for(&k_moved),
+        "worker",
+        true,
+        false,
+        Some(1_700_000_503.0),
+    );
+    writer
+        .0
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE assignments SET host='other' WHERE id=$1",
+            &[&c_moved],
+        )
+        .unwrap();
+
+    // Second member's runner and an unmapped runner share the same host.
+    let (k_bob, c_bob) = (key(0x2008), cell(0x2008));
+    launch(
+        "ws-bob-runner",
+        "run",
+        &k_bob,
+        Some(&c_bob),
+        &name_for(&k_bob),
+        "worker",
+        true,
+        false,
+        Some(1_700_000_789.99),
+    );
+    let (k_free, c_free) = (key(0x2009), cell(0x2009));
+    launch(
+        "ws-free",
+        "run",
+        &k_free,
+        Some(&c_free),
+        &name_for(&k_free),
+        "worker",
+        true,
+        false,
+        Some(1_700_000_800.5),
+    );
+
+    // ws-alpha has 6 active ownership rows (k1, k2, k_pending, k_unconf, k_job, k_moved)
+    // and 2 listed confirmed sandboxes (c2 then c1, ordered by id).
+    assert!(writer.quota_full("ws-alpha", 6).unwrap());
+    assert!(!writer.quota_full("ws-alpha", 7).unwrap());
+
+    let before = counts_before();
+    let alice = writer.workspace("ws-alice", &alice_agents).unwrap();
+    let bob = writer
+        .workspace("ws-bob", &[agent("ws-bob-runner", 3)])
+        .unwrap();
+    let carol = writer.workspace("ws-carol", &[]).unwrap();
+    assert_eq!(
+        counts_before(),
+        before,
+        "workspace never writes ledger rows"
+    );
+
+    assert_eq!(alice["task_owner"], "ws-alice");
+    assert_eq!(
+        alice["agents"],
+        json!([
+            {
+                "name": "ws-alpha",
+                "quota": 2,
+                "used": 6,
+                "cells": [
+                    {"id": c2, "name": name_for(&k2), "created_at": 1_700_000_456_i64},
+                    {"id": c1, "name": name_for(&k1), "created_at": 1_700_000_123_i64},
+                ]
+            },
+            {"name": "ws-zeta", "quota": 4, "used": 0, "cells": []}
+        ])
+    );
+    // Exact key enforcement: no request_id, host, team or extra fields anywhere.
+    for entry in alice["agents"].as_array().unwrap() {
+        assert_eq!(
+            keys_of(entry),
+            BTreeSet::from([
+                "cells".to_owned(),
+                "name".to_owned(),
+                "quota".to_owned(),
+                "used".to_owned(),
+            ])
+        );
+        for item in entry["cells"].as_array().unwrap() {
+            assert_eq!(
+                keys_of(item),
+                BTreeSet::from(["created_at".to_owned(), "id".to_owned(), "name".to_owned(),])
+            );
+        }
+    }
+    let alice_text = alice.to_string();
+    assert!(!alice_text.contains(&k1));
+    assert!(!alice_text.contains("worker"));
+    assert!(!alice_text.contains("ws-bob-runner"));
+    assert!(!alice_text.contains("ws-free"));
+
+    // Two-member isolation and unmapped member remain empty.
+    assert_eq!(bob["task_owner"], "ws-bob");
+    assert_eq!(
+        bob["agents"],
+        json!([
+            {
+                "name": "ws-bob-runner",
+                "quota": 3,
+                "used": 1,
+                "cells": [
+                    {"id": c_bob, "name": name_for(&k_bob), "created_at": 1_700_000_789_i64}
+                ]
+            }
+        ])
+    );
+    assert_eq!(carol["agents"], json!([]));
+
+    // Verified deletion releases ownership: removed from both `used` and `cells`.
+    {
+        let mut db = writer.0.lock().unwrap();
+        let del = key(0x200a);
+        claim(
+            &mut db,
+            &del,
+            "ws-alpha",
+            16,
+            "delete",
+            Some("worker"),
+            Some(&c2),
+        )
+        .unwrap();
+        finish(&mut db, &del, Some("worker"), Some(&c2), "ok", false, None).unwrap();
+    }
+    let after_del = writer.workspace("ws-alice", &alice_agents).unwrap();
+    assert_eq!(after_del["agents"][0]["used"], 5);
+    assert_eq!(
+        after_del["agents"][0]["cells"],
+        json!([{"id": c1, "name": name_for(&k1), "created_at": 1_700_000_123_i64}])
+    );
+
+    // Reconciliation expiry removes assignment and releases ownership; reusing
+    // the name under a new ID is never attributed.
+    let rest: Vec<(String, String)> = writer
+        .0
+        .lock()
+        .unwrap()
+        .query(
+            "SELECT name,id FROM assignments WHERE host='worker' AND id<>$1",
+            &[&c1],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    ledger.observe("worker", &rest).unwrap();
+    let mut reused = rest;
+    reused.push((name_for(&k1), cell(0x2099)));
+    ledger.observe("worker", &reused).unwrap();
+    let after_exp = writer.workspace("ws-alice", &alice_agents).unwrap();
+    assert_eq!(after_exp["agents"][0]["used"], 4);
+    assert_eq!(after_exp["agents"][0]["cells"], json!([]));
+    // Bob's cell on the same host is untouched.
+    let bob_after = writer
+        .workspace("ws-bob", &[agent("ws-bob-runner", 3)])
+        .unwrap();
+    assert_eq!(bob_after["agents"][0]["used"], 1);
+    assert_eq!(bob_after["agents"][0]["cells"].as_array().unwrap().len(), 1);
+
+    // Fail closed on malformed/ambiguous data on an owned runner, without
+    // affecting another member.
+    assert_eq!(
+        writer.workspace("ws-bad", &[agent("malformed", 1)]),
+        Err(Error::Unavailable)
+    );
+    assert_eq!(
+        writer.workspace(
+            "ws-crowd-owner",
+            &[agent("ws-zeta", 4), agent("crowded", 8)]
+        ),
+        Err(Error::Unavailable)
+    );
+    let (k_neg, c_neg) = (key(0x200b), cell(0x200b));
+    launch(
+        "ws-neg",
+        "run",
+        &k_neg,
+        Some(&c_neg),
+        &name_for(&k_neg),
+        "worker",
+        true,
+        false,
+        Some(-10.0),
+    );
+    assert_eq!(
+        writer.workspace("ws-neg-owner", &[agent("ws-neg", 1)]),
+        Err(Error::Unavailable)
+    );
+    // Input bounds and malformed arguments fail closed.
+    let too_many: Vec<WorkspaceAgent> = (0..=WORKSPACE_AGENT_LIMIT)
+        .map(|i| agent(&format!("r-{i}"), 1))
+        .collect();
+    assert_eq!(
+        writer.workspace("ws-alice", &too_many),
+        Err(Error::Unavailable)
+    );
+    assert_eq!(
+        writer.workspace("ws-alice", &[agent("ws-zeta", 1), agent("ws-zeta", 2)]),
+        Err(Error::Unavailable)
+    );
+    assert_eq!(
+        writer.workspace("ws-alice", &[agent("ws-zeta", 0)]),
+        Err(Error::Unavailable)
+    );
+    assert_eq!(
+        writer.workspace("ws-alice", &[agent("ws-zeta", 9)]),
+        Err(Error::Unavailable)
+    );
+    assert_eq!(writer.workspace("operator", &[]), Err(Error::Unavailable));
+    assert_eq!(
+        writer.workspace("ws-alice", &[agent("ws-alice", 1)]),
+        Err(Error::Unavailable)
+    );
 }

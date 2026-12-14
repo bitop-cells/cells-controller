@@ -55,6 +55,24 @@ A released, reassigned or renamed Cell is omitted. More than 8 rows or a
 malformed row fails with 503 rather than a partial list. The controller
 calls no worker. Query each Cell's status separately.
 
+## Workspace inventory
+
+`GET /v1/workspace` lets an authenticated `member` inspect its explicitly owned
+dedicated service runners. Each runner opts in through an optional
+`compute_owner` string in `accounts.json` naming an existing `member`, validated
+after task grants are applied (task-granted runners and all other roles are
+rejected, and ownership is never inferred). Every other role, method,
+idempotency key, query, `Origin` header or body is refused. One read-only
+snapshot returns `{"task_owner","observed_at","agents":[{"name","quota","used","cells":[{"id","name","created_at"}]}]}`
+with agents ordered by name and cells ordered by ID, including empty owned
+runners. `used` counts unreleased ownership reservations with the same quota
+predicate (including pending and unconfirmed launches); `cells` lists only
+assigned successful sandboxes using the `/v1/sandboxes` joins, with `created_at`
+floored from launch `started_at`. Request IDs, hosts, team fields and guest
+content are never returned. More than 32 agents, more than 8 listed cells on
+any runner, or any malformed or ambiguous row fails with 503 rather than a
+partial view. The controller calls no worker and writes no ledger row.
+
 ## Offline tooling
 
 Use Python cryptography 50.
@@ -173,3 +191,17 @@ prevents reissue for that destination. A busy writer can delay a revocation
 receipt, so retry recording it after local denial. A future live integration
 needs authenticated worker observations of the originating TAP, control of
 query rates and a release procedure for the separate approval table.
+
+### Workspace rollout and rollback
+
+Deploy the controller with the existing roster first. Verify a member can
+read an empty workspace. Before adding a link, check both the accounts
+and the loaded task grants. The schedule generator cannot see the grants.
+Confirm the runner has no task grant and that the member may see **all**
+its sandbox assignments and quota usage. Keep the previous policy for
+rollback. Apply the explicit `compute_owner` link, verify both mapped and
+unmapped reads, then deploy the portal and enable only GET /api/workspace.
+
+To roll back, withdraw the member route and revert the portal first.
+Restore the previous roster without `compute_owner` before starting an
+older controller. Older controllers reject the whole roster with this field.

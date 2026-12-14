@@ -49,6 +49,31 @@ class RosterTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0 if valid else 1, result.stderr)
                 self.assertEqual((base/folder/"api-alice/cert.der").exists(), valid)
                 self.assertEqual((base/folder).exists(), valid)
+            for index, (accounts, valid) in enumerate([
+                ({"alice": {"role": "member", "kind": "user", "quota": 0},
+                  "agent": {"role": "runner", "kind": "service", "quota": 2, "compute_owner": "alice"},
+                  "free": {"role": "runner", "kind": "service", "quota": 1}}, True),
+                ({"agent": {"role": "runner", "kind": "service", "quota": 1, "compute_owner": "missing"}}, False),
+                ({"mgr": {"role": "manager", "kind": "user", "quota": 2},
+                  "agent": {"role": "runner", "kind": "service", "quota": 1, "compute_owner": "mgr"}}, False),
+                ({"alice": {"role": "member", "kind": "user", "quota": 0},
+                  "agent": {"role": "runner", "kind": "user", "quota": 1, "compute_owner": "alice"}}, False),
+                ({"alice": {"role": "member", "kind": "user", "quota": 0},
+                  "other": {"role": "member", "kind": "user", "quota": 0, "compute_owner": "alice"}}, False),
+                ({"alice": {"role": "member", "kind": "user", "quota": 0},
+                  "agent": {"role": "runner", "kind": "service", "quota": 1, "compute_owner": None}}, False),
+                ({"alice": {"role": "member", "kind": "user", "quota": 0},
+                  "agent": {"role": "runner", "kind": "service", "quota": 1, "compute_owner": ""}}, False),
+                ({"alice": {"role": "member", "kind": "user", "quota": 0},
+                  "agent": {"role": "runner", "kind": "service", "quota": 1, "compute_owner": "operator"}}, False),
+            ]):
+                folder = f"owner-{index}"
+                (base/"accounts.json").write_text(json.dumps(accounts))
+                result = subprocess.run([sys.executable, "-B", DEPLOY/"schedule.py",
+                                         start, "first/ca.key", folder, "--accounts",
+                                         "accounts.json"], cwd=base, capture_output=True)
+                self.assertEqual(result.returncode, 0 if valid else 1, result.stderr)
+                self.assertEqual((base/folder).exists(), valid)
             pin = hashlib.sha256((base / "two.pub").read_bytes()).hexdigest()
             change(start, "bad", "--enroll", "two", "two.pub", "0"*64, reject=True)
             change(start, "bad", "--enroll", "operator", "two.pub", pin, reject=True)

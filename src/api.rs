@@ -11,7 +11,7 @@ use cells_core::{
 use http_body_util::{BodyExt, Full, Limited, StreamBody, combinators::UnsyncBoxBody};
 use hyper::{
     Request, Response,
-    body::{Bytes, Frame, Incoming},
+    body::{Bytes, Frame},
     server::conn::http1,
     service::service_fn,
 };
@@ -31,18 +31,29 @@ enum Role {
     Manager,
     Operator,
 }
+fn optional_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Account {
     role: Role,
     kind: String,
     quota: u16,
+    #[serde(default, deserialize_with = "optional_string")]
+    compute_owner: Option<String>,
     #[serde(skip)]
     grant: Option<Arc<pg::tasks::Grant>>,
 }
 impl Account {
     fn valid_for_roster(&self) -> bool {
         matches!(self.kind.as_str(), "user" | "service")
+            && self.compute_owner.as_deref().is_none_or(|owner| {
+                self.role == Role::Runner
+                    && self.kind == "service"
+                    && cells_core::compute::label(owner)
+                    && owner != "operator"
+            })
             && match self.role {
                 Role::Member => self.kind == "user" && self.quota == 0,
                 Role::Submitter => self.kind == "service" && self.quota == 0,
@@ -51,6 +62,14 @@ impl Account {
                 Role::Manager => self.kind == "user" && (1..=8).contains(&self.quota),
                 Role::Operator => false,
             }
+    }
+
+    fn member(&self) -> bool {
+        self.role == Role::Member
+            && self.kind == "user"
+            && self.quota == 0
+            && self.compute_owner.is_none()
+            && self.grant.is_none()
     }
 }
 impl Role {
@@ -74,6 +93,21 @@ impl Role {
     }
 }
 type Roster = BTreeMap<String, Account>;
+fn validate_compute_owners(map: &Roster) -> io::Result<()> {
+    for (name, acct) in map {
+        let Some(owner) = acct.compute_owner.as_deref() else {
+            continue;
+        };
+        if !acct.dedicated_runner()
+            || !cells_core::compute::label(owner)
+            || owner == name
+            || !map.get(owner).is_some_and(Account::member)
+        {
+            return Err(fail("invalid compute_owner"));
+        }
+    }
+    Ok(())
+}
 fn roster(hub: &Hub) -> io::Result<Roster> {
     let dir = &hub.credentials;
     let mut map: Roster = serde_json::from_slice(&fs::read(dir.join("accounts.json"))?)?;
@@ -93,12 +127,14 @@ fn roster(hub: &Hub) -> io::Result<Roster> {
         seen.push(pin);
     }
     tasks::configure(&mut map)?;
+    validate_compute_owners(&map)?;
     map.insert(
         "operator".into(),
         Account {
             role: Role::Operator,
             kind: "user".into(),
             quota: 0,
+            compute_owner: None,
             grant: None,
         },
     );
@@ -540,12 +576,74 @@ fn sandboxes(
     }
 }
 
-async fn handle(
+fn workspace_agents(actor: &str, roster: &Roster) -> Result<Vec<pg::WorkspaceAgent>, ()> {
+    if !cells_core::compute::label(actor)
+        || actor == "operator"
+        || !roster.get(actor).is_some_and(Account::member)
+    {
+        return Err(());
+    }
+    let mut agents = Vec::new();
+    for (name, acct) in roster {
+        let Some(owner) = acct.compute_owner.as_deref() else {
+            continue;
+        };
+        if owner != actor {
+            continue;
+        }
+        if !cells_core::compute::label(name) || name == "operator" || !acct.dedicated_runner() {
+            return Err(());
+        }
+        agents.push(pg::WorkspaceAgent {
+            name: name.clone(),
+            quota: acct.quota,
+        });
+    }
+    if agents.len() > pg::WORKSPACE_AGENT_LIMIT {
+        return Err(());
+    }
+    Ok(agents)
+}
+
+// The authenticated member's explicitly owned dedicated service runners and
+// their recorded sandbox assignments from one read-only ledger snapshot.
+fn workspace(
+    hub: &Hub,
+    actor: &str,
+    account: &Account,
+    roster: &Roster,
+    method: &str,
+    key: bool,
+    body: &Value,
+) -> Answer {
+    if method != "GET" || !account.member() {
+        return denied();
+    }
+    if key || *body != json!({}) {
+        return bad();
+    }
+    let Ok(agents) = workspace_agents(actor, roster) else {
+        return failed();
+    };
+    let Some(writer) = &hub.writer else {
+        return failed();
+    };
+    match writer.workspace(actor, &agents) {
+        Ok(listing) => reply(200, listing),
+        Err(_) => failed(),
+    }
+}
+
+async fn handle<B>(
     hub: Arc<Hub>,
     actor: String,
     roster: Arc<Roster>,
-    request: Request<Incoming>,
-) -> Result<Answer, Infallible> {
+    request: Request<B>,
+) -> Result<Answer, Infallible>
+where
+    B: hyper::body::Body<Data = Bytes>,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     let Some(account) = roster.get(&actor).cloned() else {
         return Ok(denied());
     };
@@ -633,6 +731,17 @@ async fn handle(
                 &hub,
                 &actor,
                 &account,
+                head.method.as_str(),
+                key.is_some(),
+                &obj,
+            );
+        }
+        if head.uri.path() == "/v1/workspace" {
+            return workspace(
+                &hub,
+                &actor,
+                &account,
+                &roster,
                 head.method.as_str(),
                 key.is_some(),
                 &obj,
@@ -745,6 +854,7 @@ mod tests {
                 role,
                 kind: kind.into(),
                 quota,
+                compute_owner: None,
                 grant: None,
             }
             .valid_for_roster()
@@ -835,6 +945,7 @@ mod tests {
             role,
             kind: kind.into(),
             quota,
+            compute_owner: None,
             grant,
         };
         let status = |a: &Account, method, key, body: Value| {
@@ -883,6 +994,7 @@ mod tests {
                 role,
                 kind: kind.into(),
                 quota: 0,
+                compute_owner: None,
                 grant: None,
             };
             assert!(account.valid_for_roster());
@@ -915,6 +1027,7 @@ mod tests {
                     role,
                     kind: "service".into(),
                     quota: 1,
+                    compute_owner: None,
                     grant: None,
                 },
                 "POST",
@@ -1038,5 +1151,291 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn compute_owner_requires_a_dedicated_service_runner_and_existing_member() {
+        // Old configs without compute_owner still deserialize and validate cleanly.
+        let legacy: Roster = serde_json::from_value(json!({
+            "alice": {"role":"member","kind":"user","quota":0},
+            "agent-a": {"role":"runner","kind":"service","quota":2},
+            "mgr": {"role":"manager","kind":"user","quota":4}
+        }))
+        .unwrap();
+        assert!(legacy.values().all(Account::valid_for_roster));
+        assert!(validate_compute_owners(&legacy).is_ok());
+
+        // Valid explicit mapping: dedicated service runners pointing to existing members.
+        let mut valid: Roster = serde_json::from_value(json!({
+            "alice": {"role":"member","kind":"user","quota":0},
+            "bob": {"role":"member","kind":"user","quota":0},
+            "agent-b": {"role":"runner","kind":"service","quota":4,"compute_owner":"alice"},
+            "agent-a": {"role":"runner","kind":"service","quota":1,"compute_owner":"alice"},
+            "bob-agent": {"role":"runner","kind":"service","quota":8,"compute_owner":"bob"},
+            "unmapped": {"role":"runner","kind":"service","quota":2},
+            "task-runner": {"role":"runner","kind":"service","quota":1},
+            "mgr": {"role":"manager","kind":"user","quota":2}
+        }))
+        .unwrap();
+        assert!(valid.values().all(Account::valid_for_roster));
+        assert!(validate_compute_owners(&valid).is_ok());
+
+        // Never infer ownership from task grants or unmapped dedicated runners.
+        let grant: Arc<pg::tasks::Grant> = Arc::new(
+            serde_json::from_value(json!({
+                "owner":"alice","agent":"sub","expires_at":4102444800_i64,
+                "plan":{"project":"demo","runner":"task-runner","revision":"a".repeat(40),
+                "sha256":"b".repeat(64),"steps":["test.sh"],"artifacts":["report.txt"],
+                "plan_sha256":"c".repeat(64)}
+            }))
+            .unwrap(),
+        );
+        valid.get_mut("task-runner").unwrap().grant = Some(grant.clone());
+        assert!(validate_compute_owners(&valid).is_ok());
+        assert_eq!(
+            workspace_agents("alice", &valid).unwrap(),
+            vec![
+                pg::WorkspaceAgent {
+                    name: "agent-a".into(),
+                    quota: 1,
+                },
+                pg::WorkspaceAgent {
+                    name: "agent-b".into(),
+                    quota: 4,
+                },
+            ]
+        );
+        assert_eq!(
+            workspace_agents("bob", &valid).unwrap(),
+            vec![pg::WorkspaceAgent {
+                name: "bob-agent".into(),
+                quota: 8,
+            }]
+        );
+
+        // Once tasks::configure attaches a grant, a runner with compute_owner is rejected.
+        let mut granted_owner = valid.clone();
+        granted_owner.get_mut("agent-a").unwrap().grant = Some(grant);
+        assert!(validate_compute_owners(&granted_owner).is_err());
+        assert!(workspace_agents("alice", &granted_owner).is_err());
+
+        // Malformed JSON types for compute_owner fail deserialization.
+        for bad_json in [
+            json!({"r":{"role":"runner","kind":"service","quota":1,"compute_owner":null}}),
+            json!({"r":{"role":"runner","kind":"service","quota":1,"compute_owner":42}}),
+            json!({"r":{"role":"runner","kind":"service","quota":1,"compute_owner":["alice"]}}),
+            json!({"r":{"role":"runner","kind":"service","quota":1,"extra":true}}),
+        ] {
+            assert!(serde_json::from_value::<Roster>(bad_json).is_err());
+        }
+
+        // Malformed targets or non-dedicated accounts fail validation.
+        for bad_roster in [
+            // Missing target member
+            json!({"r":{"role":"runner","kind":"service","quota":1,"compute_owner":"ghost"}}),
+            // Empty or invalid label
+            json!({"alice":{"role":"member","kind":"user","quota":0},
+                   "r":{"role":"runner","kind":"service","quota":1,"compute_owner":""}}),
+            json!({"alice":{"role":"member","kind":"user","quota":0},
+                   "r":{"role":"runner","kind":"service","quota":1,"compute_owner":"BAD"}}),
+            // Points to operator
+            json!({"r":{"role":"runner","kind":"service","quota":1,"compute_owner":"operator"}}),
+            // Points to non-member roles
+            json!({"mgr":{"role":"manager","kind":"user","quota":2},
+                   "r":{"role":"runner","kind":"service","quota":1,"compute_owner":"mgr"}}),
+            json!({"v":{"role":"viewer","kind":"service","quota":0},
+                   "r":{"role":"runner","kind":"service","quota":1,"compute_owner":"v"}}),
+            json!({"s":{"role":"submitter","kind":"service","quota":0},
+                   "r":{"role":"runner","kind":"service","quota":1,"compute_owner":"s"}}),
+            json!({"r2":{"role":"runner","kind":"service","quota":1},
+                   "r":{"role":"runner","kind":"service","quota":1,"compute_owner":"r2"}}),
+            // Set on non-dedicated-service-runner accounts
+            json!({"alice":{"role":"member","kind":"user","quota":0},
+                   "r":{"role":"runner","kind":"user","quota":1,"compute_owner":"alice"}}),
+            json!({"alice":{"role":"member","kind":"user","quota":0},
+                   "r":{"role":"runner","kind":"service","quota":0,"compute_owner":"alice"}}),
+            json!({"alice":{"role":"member","kind":"user","quota":0},
+                   "r":{"role":"runner","kind":"service","quota":9,"compute_owner":"alice"}}),
+            json!({"alice":{"role":"member","kind":"user","quota":0},
+                   "m":{"role":"member","kind":"user","quota":0,"compute_owner":"alice"}}),
+            json!({"alice":{"role":"member","kind":"user","quota":0},
+                   "s":{"role":"submitter","kind":"service","quota":0,"compute_owner":"alice"}}),
+            json!({"alice":{"role":"member","kind":"user","quota":0},
+                   "v":{"role":"viewer","kind":"service","quota":0,"compute_owner":"alice"}}),
+            json!({"alice":{"role":"member","kind":"user","quota":0},
+                   "mgr":{"role":"manager","kind":"user","quota":2,"compute_owner":"alice"}}),
+        ] {
+            let map: Roster = serde_json::from_value(bad_roster.clone()).unwrap();
+            let ok = map.values().all(Account::valid_for_roster)
+                && validate_compute_owners(&map).is_ok();
+            assert!(!ok, "expected rejection for {bad_roster}");
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_is_read_only_and_scoped_to_member_identity() {
+        let hub = Arc::new(isolated_hub());
+        let grant: Arc<pg::tasks::Grant> = Arc::new(
+            serde_json::from_value(json!({
+                "owner":"alice","agent":"sub","expires_at":4102444800_i64,
+                "plan":{"project":"demo","runner":"task-runner","revision":"a".repeat(40),
+                "sha256":"b".repeat(64),"steps":["test.sh"],"artifacts":["report.txt"],
+                "plan_sha256":"c".repeat(64)}
+            }))
+            .unwrap(),
+        );
+        let acct = |role, kind: &str, quota, compute_owner: Option<&str>, grant| Account {
+            role,
+            kind: kind.into(),
+            quota,
+            compute_owner: compute_owner.map(str::to_owned),
+            grant,
+        };
+        let mut map = Roster::new();
+        map.insert("alice".into(), acct(Role::Member, "user", 0, None, None));
+        map.insert("bob".into(), acct(Role::Member, "user", 0, None, None));
+        map.insert(
+            "runner".into(),
+            acct(Role::Runner, "service", 2, Some("alice"), None),
+        );
+        map.insert(
+            "task-runner".into(),
+            acct(Role::Runner, "service", 1, None, Some(grant.clone())),
+        );
+        map.insert(
+            "sub".into(),
+            acct(Role::Submitter, "service", 0, None, Some(grant)),
+        );
+        map.insert(
+            "viewer".into(),
+            acct(Role::Viewer, "service", 0, None, None),
+        );
+        map.insert("manager".into(), acct(Role::Manager, "user", 2, None, None));
+        map.insert(
+            "operator".into(),
+            acct(Role::Operator, "user", 0, None, None),
+        );
+        let roster = Arc::new(map);
+
+        let send = |actor: &str, req: Request<Full<Bytes>>| {
+            let hub = hub.clone();
+            let roster = roster.clone();
+            let actor = actor.to_owned();
+            async move {
+                handle(hub, actor, roster, req)
+                    .await
+                    .unwrap()
+                    .status()
+                    .as_u16()
+            }
+        };
+
+        // Every non-member role is refused.
+        for actor in [
+            "runner",
+            "task-runner",
+            "sub",
+            "viewer",
+            "manager",
+            "operator",
+            "ghost",
+        ] {
+            let req = Request::builder()
+                .method("GET")
+                .uri("/v1/workspace")
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            assert_eq!(send(actor, req).await, 403, "actor {actor}");
+        }
+        // Non-GET methods are refused for members.
+        for method in ["POST", "PUT", "DELETE", "PATCH", "HEAD"] {
+            let req = Request::builder()
+                .method(method)
+                .uri("/v1/workspace")
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            assert_eq!(send("alice", req).await, 403, "method {method}");
+        }
+        // Subpaths under /v1/workspace are refused.
+        let subpath = Request::builder()
+            .method("GET")
+            .uri("/v1/workspace/extra")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        assert_eq!(send("alice", subpath).await, 403);
+
+        // Queries, Origin header, Idempotency-Key and any GET body are rejected with 400.
+        let with_query = Request::builder()
+            .method("GET")
+            .uri("/v1/workspace?owner=bob")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        assert_eq!(send("alice", with_query).await, 400);
+
+        let with_origin = Request::builder()
+            .method("GET")
+            .uri("/v1/workspace")
+            .header("origin", "https://example.invalid")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        assert_eq!(send("alice", with_origin).await, 400);
+
+        let with_key = Request::builder()
+            .method("GET")
+            .uri("/v1/workspace")
+            .header("idempotency-key", "1".repeat(32))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        assert_eq!(send("alice", with_key).await, 400);
+
+        let with_body = Request::builder()
+            .method("GET")
+            .uri("/v1/workspace")
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from_static(b"{}")))
+            .unwrap();
+        assert_eq!(send("alice", with_body).await, 400);
+
+        // Authorized member with unreadable ledger fails closed (503, never empty 200).
+        for member in ["alice", "bob"] {
+            let ok_req = Request::builder()
+                .method("GET")
+                .uri("/v1/workspace")
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            assert_eq!(send(member, ok_req).await, 503, "member {member}");
+        }
+
+        // Direct workspace() check for non-empty parsed body and malformed member account.
+        let alice = roster.get("alice").unwrap();
+        assert_eq!(
+            workspace(
+                &hub,
+                "alice",
+                alice,
+                &roster,
+                "GET",
+                false,
+                &json!({"task_owner":"bob"})
+            )
+            .status()
+            .as_u16(),
+            400
+        );
+        let bad_member = acct(Role::Member, "service", 0, None, None);
+        assert_eq!(
+            workspace(
+                &hub,
+                "alice",
+                &bad_member,
+                &roster,
+                "GET",
+                false,
+                &json!({})
+            )
+            .status()
+            .as_u16(),
+            403
+        );
     }
 }

@@ -62,12 +62,23 @@ def main():
     for name, rule in accounts.items():
         require(re.fullmatch("[a-z][a-z0-9-]{0,24}", name) and name != "operator"
                 and not name.endswith("-") and "api-"+name not in peers
-                and isinstance(rule, dict) and set(rule) == {"role","kind","quota"} and rule["kind"] in ("service","user")
+                and isinstance(rule, dict)
+                and {"role","kind","quota"} <= set(rule) <= {"role","kind","quota","compute_owner"}
+                and rule["kind"] in ("service","user")
                 and rule["role"] in ("viewer","runner","manager","member","submitter")
                 and (rule["role"] not in ("manager","member") or rule["kind"] == "user")
                 and (rule["role"] != "submitter" or rule["kind"] == "service") and type(rule["quota"]) is int
-                and (1 <= rule["quota"] <= 8 if rule["role"] in ("runner","manager") else rule["quota"] == 0),
+                and (1 <= rule["quota"] <= 8 if rule["role"] in ("runner","manager") else rule["quota"] == 0)
+                and ("compute_owner" not in rule
+                     or (isinstance(rule["compute_owner"], str)
+                         and rule["role"] == "runner" and rule["kind"] == "service")),
                 "invalid API account")
+    for name, rule in accounts.items():
+        if "compute_owner" in rule:
+            owner = rule["compute_owner"]
+            require(owner in accounts and owner != name and not owner.endswith("-")
+                    and not name.endswith("-") and accounts[owner]["role"] == "member",
+                    "invalid compute_owner")
     require(not any(n.startswith("api-") for n in peers), "reserved alias prefix")
     a.out.mkdir(mode=0o700)
     server = Ed25519PrivateKey.generate()
