@@ -1,8 +1,8 @@
 //! Ledger verification for same-host project network policies.
 //!
 //! Confirms that a controller-built [`Policy`] still matches one read-only
-//! repeatable-read snapshot of the primary ledger before delivery and during
-//! periodic re-checks.
+//! repeatable-read snapshot of the primary ledger before dispatch and again
+//! before confirming the reply. The worker owns live stream revocation.
 //!
 //! IMPORTANT: The ledger does NOT store authoritative VM generations or lease
 //! expiry timestamps. Returning `Ok(true)` only confirms ledger consistency

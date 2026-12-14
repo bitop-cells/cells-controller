@@ -37,6 +37,21 @@ fn intent(tx: &mut Transaction<'_>, key: &str, actor: &str, verb: &str) -> Resul
 }
 
 impl Writer {
+    pub fn connection_time(&self) -> Result<u64> {
+        let t: i64 = self
+            .1
+            .snapshot(|tx| {
+                Ok(tx
+                    .query_one(
+                        "SELECT floor(extract(epoch FROM clock_timestamp()))::bigint",
+                        &[],
+                    )?
+                    .get(0))
+            })
+            .map_err(|_| Error::Unavailable)?;
+        t.try_into().map_err(|_| Error::Unavailable)
+    }
+
     /// Select a worker only from confirmed project launches. Revalidate
     /// under the writer lock after gathering generation and lease observations.
     pub fn connection_host(&self, actor: &str, owner: &str, project: &Project) -> Result<String> {
@@ -63,6 +78,9 @@ impl Writer {
                 )?)
             })
             .map_err(|_| Error::Unavailable)?;
+        if rows.len() > 1 {
+            return Err(Error::Conflict);
+        }
         let [row] = rows.as_slice() else {
             return Err(Error::Denied);
         };
@@ -93,7 +111,7 @@ impl Writer {
         if !project_network::verify(&mut tx, actor, owner, host, p)
             .map_err(|_| Error::Unavailable)?
         {
-            return Err(Error::Denied);
+            return Err(Error::Conflict);
         }
         let raw = serde_json::to_string(p).map_err(|_| Error::Unavailable)?;
         let expiry = i64::try_from(p.expires_at).map_err(|_| Error::Invalid)?;

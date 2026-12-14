@@ -6,12 +6,45 @@ use cells_core::project::{
     network::{Endpoint, Policy, Rule, valid_rules},
 };
 use pg::projects::Error;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::BTreeSet;
 
 pub(super) const PATH: &str = "/v1/compute/connections";
 // Serialize open/withdraw dispatches. A close may never overtake an open
 // between its committed intent and admission to the worker's command queue.
-static DISPATCH: Mutex<()> = Mutex::new(());
+static DISPATCH: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+struct Reservation(String);
+impl Reservation {
+    fn enter(actor: &str, name: &str) -> Result<Self, Error> {
+        let scoped = format!("{actor}/{name}");
+        if !DISPATCH
+            .lock()
+            .map_err(|_| Error::Unavailable)?
+            .insert(scoped.clone())
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(Self(scoped))
+    }
+}
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let Ok(mut in_flight) = DISPATCH.lock() {
+            in_flight.remove(&self.0);
+        }
+    }
+}
+#[test]
+fn busy_projects_do_not_block_other_withdrawals() {
+    let active = Reservation::enter("runner", "alpha").unwrap();
+    assert!(matches!(
+        Reservation::enter("runner", "alpha"),
+        Err(Error::Conflict)
+    ));
+    assert!(Reservation::enter("runner", "beta").is_ok());
+    assert!(Reservation::enter("other", "alpha").is_ok());
+    drop(active);
+    assert!(Reservation::enter("runner", "alpha").is_ok());
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,15 +68,8 @@ impl Change {
         json!({"name":self.name,"revision":self.revision,"rules":self.rules,"expires_at":expires_at})
     }
 }
-fn now() -> Result<u64, Error> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|t| t.as_secs())
-        .map_err(|_| Error::Unavailable)
-}
-
 fn apply(hub: &Hub, actor: &str, owner: &str, key: &str, c: Change) -> Result<Value, Error> {
-    let _lock = DISPATCH.try_lock().map_err(|_| Error::Unavailable)?;
+    let _lock = Reservation::enter(actor, &c.name)?;
     let writer = hub.writer.as_ref().ok_or(Error::Unavailable)?;
     if c.seconds == 0 {
         let (open, host) = writer.reserve_disconnect(key, actor, owner, &c.name, c.revision)?;
@@ -82,7 +108,12 @@ fn apply(hub: &Hub, actor: &str, owner: &str, key: &str, c: Change) -> Result<Va
             expires_at: v["expires_at"].as_u64().ok_or(Error::Unavailable)?,
         });
     }
-    let issued_at = now()?;
+    // Anchor to the same primary clock as the durable hold. Reserve a
+    // second inside the requested lifetime for worker clock rounding.
+    let issued_at = writer
+        .connection_time()?
+        .checked_sub(1)
+        .ok_or(Error::Unavailable)?;
     let expires_at = issued_at + c.seconds;
     let p = Policy {
         owner: owner.into(),
@@ -101,8 +132,7 @@ fn apply(hub: &Hub, actor: &str, owner: &str, key: &str, c: Change) -> Result<Va
     let confirmed = hub
         .send(&host, &["project-open", key, &raw])
         .is_ok_and(|v| v["key"] == key && v["active"] == true && v["host"] == host)
-        && writer.project_network_current(actor, owner, &p) == Ok(true)
-        && now().is_ok_and(|t| (issued_at..expires_at).contains(&t));
+        && writer.project_network_current(actor, owner, &p) == Ok(true);
     if !confirmed {
         // Best effort only. Retain the hold until a separately recorded
         // close is confirmed or the worker deadline has passed.
@@ -125,7 +155,7 @@ pub(super) fn serve(
     let Some(owner) = account.project_owner(actor) else {
         return denied();
     };
-    if method != "POST" || !account.project_runner() {
+    if method != "POST" {
         return denied();
     }
     let Some(key) = key.filter(|k| valid_hex(k)) else {
@@ -134,6 +164,9 @@ pub(super) fn serve(
     let Ok(c) = serde_json::from_slice::<Change>(body) else {
         return bad();
     };
+    if c.seconds != 0 && !account.project_runner() {
+        return denied();
+    }
     if !c.valid() {
         return bad();
     }
