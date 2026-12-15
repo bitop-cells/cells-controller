@@ -249,13 +249,46 @@ fn serve_workspace(
         },
         ("POST", "/v1/workspace/agents") => {
             let Some(agent) = AgentRecord::parse(bytes) else {
-                return bad();
+                return error(
+                    400,
+                    "Invalid agent payload. Check agent ID, name, quota (1-32), and allowed network.",
+                );
             };
             if agent.owner_user_id != actor {
                 return denied();
             }
             match writer.upsert_agent_member(actor, &agent) {
                 Ok(saved) => reply(200, json!({ "agent": saved })),
+                Err(pg::tasks::Error::Invalid) => {
+                    let has_user = writer
+                        .list_users()
+                        .ok()
+                        .is_some_and(|users| users.iter().any(|u| u.id == actor));
+                    if !has_user {
+                        error(
+                            400,
+                            "Your account is not provisioned in the Cloud control plane yet. Ask an administrator to create your user record and assign a policy.",
+                        )
+                    } else {
+                        error(400, "Invalid agent configuration.")
+                    }
+                }
+                Err(pg::tasks::Error::Conflict | pg::tasks::Error::Full) => {
+                    match writer.effective_policy_for_user(actor) {
+                        Ok(None) => error(
+                            409,
+                            "Your account has no assigned platform policy. Ask an administrator to assign one.",
+                        ),
+                        Ok(Some(p)) if !p.allow_self_service_agents => error(
+                            409,
+                            "Self-service AI agent creation is disabled by your platform policy.",
+                        ),
+                        _ => error(
+                            409,
+                            "Agent quota or policy ceiling exceeded, or agent ID belongs to another user.",
+                        ),
+                    }
+                }
                 Err(e) => map_pg_err(e),
             }
         }

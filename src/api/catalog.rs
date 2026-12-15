@@ -121,7 +121,10 @@ fn serve_admin(
                     Err(ans) => return ans,
                 };
                 let Some(req) = UpsertImage::parse(bytes) else {
-                    return bad();
+                    return error(
+                        400,
+                        "Invalid image payload. Digest must be sha256:<64 hex chars> and reference must be pinned (no :latest).",
+                    );
                 };
                 let Some(writer) = hub.writer.as_ref() else {
                     return error(503, "catalog unavailable");
@@ -162,7 +165,10 @@ fn serve_admin(
                     return bad();
                 }
                 let Some(req) = UpsertImage::parse(bytes) else {
-                    return bad();
+                    return error(
+                        400,
+                        "Invalid image payload. Digest must be sha256:<64 hex chars> and reference must be pinned (no :latest).",
+                    );
                 };
                 if req.id != id {
                     return bad();
@@ -358,7 +364,10 @@ fn serve_member(
                     Err(ans) => return ans,
                 };
                 let Some(req) = UpsertTemplate::parse(bytes) else {
-                    return bad();
+                    return error(
+                        400,
+                        "Invalid template payload. Verify template ID, base image ID, runtime/arch, and resource limits.",
+                    );
                 };
                 // Members can NEVER create/modify global, team, or another user's templates.
                 if req.scope != TemplateScope::User || req.owner != actor || req.team_id.is_some() {
@@ -369,6 +378,10 @@ fn serve_member(
                 };
                 match writer.upsert_user_template(actor, request_id, None, &req) {
                     Ok(template) => reply(200, json!({"template": template})),
+                    Err(pg::tasks::Error::Unknown) => error(
+                        404,
+                        "Base image not found in catalog. Ask an administrator to register an image first.",
+                    ),
                     Err(e) => map_pg_error(e),
                 }
             }

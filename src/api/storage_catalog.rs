@@ -144,7 +144,10 @@ fn serve_admin(
                 Err(ans) => return ans,
             };
             let Some(req) = UpsertStoragePool::parse(bytes) else {
-                return bad();
+                return error(
+                    400,
+                    "Invalid storage pool payload. Check pool ID, name, region, zone, backend, and capacity.",
+                );
             };
             let writer = match require_writer(hub) {
                 Ok(w) => w,
@@ -499,6 +502,25 @@ fn serve_member(
                 Err(err) => map_err(err),
             }
         }
+        ("GET", ["pools"]) => {
+            if let Err(ans) = require_get(key, bytes) {
+                return ans;
+            }
+            let writer = match require_writer(hub) {
+                Ok(w) => w,
+                Err(ans) => return ans,
+            };
+            match writer.list_storage_pools() {
+                Ok(pools) => {
+                    let active: Vec<_> = pools
+                        .into_iter()
+                        .filter(|p| p.status == cells_core::storage_catalog::PoolStatus::Healthy)
+                        .collect();
+                    reply(200, json!({"pools": active}))
+                }
+                Err(err) => map_err(err),
+            }
+        }
         ("GET", ["volumes"]) => {
             if let Err(ans) = require_get(key, bytes) {
                 return ans;
@@ -518,7 +540,10 @@ fn serve_member(
                 Err(ans) => return ans,
             };
             let Some(req) = CreateVolume::parse(bytes) else {
-                return bad();
+                return error(
+                    400,
+                    "Invalid volume request. Provide a valid name, storage pool ID, and size (1-16384 GiB).",
+                );
             };
             if req.owner.as_deref().is_some_and(|owner| owner != actor) {
                 return denied();
@@ -535,6 +560,10 @@ fn serve_member(
                 Some(request_id),
             ) {
                 Ok(volume) => reply(200, json!({"volume": volume})),
+                Err(pg::tasks::Error::Unknown) => error(
+                    404,
+                    "Storage pool not found. Ask an administrator to register an active storage pool first.",
+                ),
                 Err(err) => map_err(err),
             }
         }
@@ -750,6 +779,7 @@ fn serve_member(
         (
             _,
             []
+            | ["pools"]
             | ["volumes"]
             | ["volumes", _]
             | ["volumes", _, "attach" | "detach"]
@@ -1120,18 +1150,50 @@ mod tests {
             503
         );
 
-        // Admin-only resources do not exist under /v1/workspace/storage -> 404.
-        for path in [
-            "/v1/workspace/storage/pools",
-            "/v1/workspace/storage/orphans",
-        ] {
-            assert_eq!(
-                serve(&hub, "alice", &roster, "GET", path, None, b"")
-                    .status()
-                    .as_u16(),
-                404
-            );
-        }
+        // Members can read active storage pools (fails closed 503 without ledger)
+        // but cannot mutate pools (403) or view host orphan disks (404).
+        assert_eq!(
+            serve(
+                &hub,
+                "alice",
+                &roster,
+                "GET",
+                "/v1/workspace/storage/pools",
+                None,
+                b""
+            )
+            .status()
+            .as_u16(),
+            503
+        );
+        assert_eq!(
+            serve(
+                &hub,
+                "alice",
+                &roster,
+                "POST",
+                "/v1/workspace/storage/pools",
+                Some(&key),
+                b"{}"
+            )
+            .status()
+            .as_u16(),
+            403
+        );
+        assert_eq!(
+            serve(
+                &hub,
+                "alice",
+                &roster,
+                "GET",
+                "/v1/workspace/storage/orphans",
+                None,
+                b""
+            )
+            .status()
+            .as_u16(),
+            404
+        );
     }
 
     #[tokio::test]
