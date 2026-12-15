@@ -18,7 +18,9 @@ fn admission_error(reply: &Value) -> bool {
 }
 
 pub fn admission_refused(verb: &str, reply: &Value) -> bool {
-    matches!(verb, "create" | "run") && admission_error(reply)
+    matches!(verb, "create" | "run" | "clone")
+        && reply.as_object().is_some_and(|fields| fields.len() == 1)
+        && admission_error(reply)
 }
 
 pub fn no_allocation(error: &Value) -> bool {
@@ -71,7 +73,8 @@ mod tests {
         for reason in [NAME, FULL, DRAINED, OFFLINE_ONLY, NEED_ARM] {
             let mut e = json!({"host":"worker","error":reason});
             assert!(!no_allocation(&e));
-            assert!(admission_refused("run", &e));
+            assert!(!admission_refused("run", &e));
+            assert!(admission_refused("run", &json!({"error":reason})));
             assert!(!admission_refused("start", &e));
             e["admission_refused"] = json!(true);
             assert!(no_allocation(&e) && precondition(&e));

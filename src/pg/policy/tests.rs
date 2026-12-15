@@ -182,8 +182,8 @@ fn inventory_race(
         None,
     )
     .unwrap();
-    crate::pg::finish_refused_delete(&mut ledger.0, &refused).unwrap();
-    assert!(crate::pg::finish_refused_delete(&mut ledger.0, &refused).is_err());
+    crate::pg::finish_refused_transition(&mut ledger.0, &refused, "delete").unwrap();
+    assert!(crate::pg::finish_refused_transition(&mut ledger.0, &refused, "delete").is_err());
     assert!(
         claim(
             &mut ledger.0,

@@ -35,6 +35,12 @@ pub(super) fn send(hub: &Hub, host: &str, epoch: &Arc<()>, args: &[&str]) -> Opt
     send_with(hub, host, epoch, args, |_| {})
 }
 
+#[cfg(any(
+    feature = "terminal",
+    feature = "member",
+    feature = "previews",
+    feature = "lifecycle"
+))]
 pub(super) fn send_with(
     hub: &Hub,
     host: &str,

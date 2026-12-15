@@ -135,6 +135,8 @@ impl Job {
 }
 
 struct Hub {
+    #[cfg(feature = "volumes")]
+    volume: Option<cells_core::volume::Policy>,
     #[cfg(feature = "lifecycle")]
     lifecycle: api::lifecycle::Registry,
     #[cfg(feature = "policy")]
@@ -161,6 +163,16 @@ fn fail(msg: &str) -> io::Error {
 }
 fn missing(alias: &str) -> Value {
     json!({"error":"host disconnected or outcome unknown","host":alias})
+}
+// A local submission failure is distinguishable from a lost reply.
+// agent_reply below never copies this marker from a worker.
+fn unsent(verb: Option<&str>, mut error: Value) -> Value {
+    if matches!(verb, Some("start" | "stop" | "create" | "run" | "clone")) {
+        error["not_sent"] = json!(true);
+    } else if verb == Some("delete") {
+        return json!({"error":"delete not sent"});
+    }
+    error
 }
 fn agent_reply(sequence: u64, echo: u64, verb: &str, reply: Value) -> io::Result<Reply> {
     if echo != sequence {
@@ -230,6 +242,8 @@ impl Hub {
             lifecycle: api::lifecycle::Registry::load(&state)?,
             #[cfg(feature = "policy")]
             policy: api::policy::Authority::load(&state)?,
+            #[cfg(feature = "volumes")]
+            volume: api::volumes::load(&state)?,
             state,
             credentials: dir.into(),
             pins,
@@ -255,10 +269,7 @@ impl Hub {
             .get_mut(alias)
             .ok_or_else(|| missing(alias))
             .and_then(|session| session.submit(job));
-        if args.first() == Some(&"delete") && submitted.is_err() {
-            return Err(json!({"error":"delete not sent"}));
-        }
-        submitted?;
+        submitted.map_err(|e| unsent(args.first().copied(), e))?;
         let mut result = rx.recv_timeout(timeout).map_err(|_| missing(alias))??;
         if let Some(obj) = result.as_object_mut() {
             if matches!(args.first(), Some(&"delete" | &"inspect"))
@@ -306,7 +317,10 @@ impl Hub {
                 // An authorization target can narrow normal routing. Unlike
                 // an operator pin, it cannot substitute for a missing assignment.
                 if authorized_host.is_some_and(|expected| expected != alias) {
-                    return Err(json!({"error":"assignment changed"}));
+                    return Err(unsent(
+                        cmd.first().copied(),
+                        json!({"error":"assignment changed"}),
+                    ));
                 }
                 if matches!(cmd, ["run" | "create" | "clone", ..])
                     && self
@@ -459,12 +473,11 @@ impl Hub {
                                 .as_ref()
                                 .is_some_and(|a| !a.dispatch(self, alias));
                         if cancelled {
-                            let message = if job.args.first().is_some_and(|v| v == "delete") {
-                                "delete not sent"
-                            } else {
-                                "host busy; request not sent"
-                            };
-                            let _ = job.reply.send(Err(json!({"error":message})));
+                            let failure = unsent(
+                                job.args.first().map(String::as_str),
+                                json!({"error":"host busy; request not sent"}),
+                            );
+                            let _ = job.reply.send(Err(failure));
                             continue;
                         }
                         #[cfg(feature = "lifecycle")]
@@ -679,6 +692,43 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_cannot_supply_local_non_dispatch_evidence() {
+        for op in ["start", "stop", "run", "create", "clone"] {
+            let claimed = unsent(Some(op), json!({"error":"busy"}));
+            assert_eq!(claimed["not_sent"], true);
+            assert_eq!(
+                agent_reply(4, 4, op, claimed).unwrap(),
+                Err(json!({"error":"busy"}))
+            );
+        }
+        assert!(
+            unsent(Some("exec"), json!({"error":"busy"}))
+                .get("not_sent")
+                .is_none()
+        );
+    }
+
+    #[cfg(feature = "pg")]
+    #[test]
+    fn offline_worker_cannot_accept_a_mutation() {
+        let hub = api::tests::isolated_hub();
+        for op in ["create", "run", "clone", "start", "stop"] {
+            let error = hub.send("offline", &[op, "missing"]).unwrap_err();
+            assert_eq!(error["not_sent"], true);
+        }
+        assert_eq!(
+            hub.send("offline", &["delete", "missing"]).unwrap_err(),
+            json!({"error":"delete not sent"})
+        );
+        assert!(
+            hub.send("offline", &["list"])
+                .unwrap_err()
+                .get("not_sent")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn advisory_inspect_skips_busy_workers_and_preserves_the_queue() {
         let (tx, rx) = mpsc::sync_channel(1);
         let mut session = Session {
@@ -759,6 +809,15 @@ mod tests {
         let error = agent_reply(1, 1, "run", forged).unwrap().unwrap_err();
         assert!(error.get("admission_refused").is_none());
         assert!(!no_allocation(&error));
+        for extra in ["not_sent", "id", "admission_refused", "host"] {
+            let mut contradictory = json!({"error":"name in use"});
+            contradictory[extra] = json!(true);
+            let error = agent_reply(2, 2, "run", contradictory)
+                .unwrap()
+                .unwrap_err();
+            assert!(error.get("admission_refused").is_none());
+            assert!(error.get("not_sent").is_none());
+        }
     }
 
     // Use only the disposable local store, including when a PG environment exists.

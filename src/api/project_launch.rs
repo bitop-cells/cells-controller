@@ -380,6 +380,8 @@ mod tests {
             lifecycle: Default::default(),
             #[cfg(feature = "policy")]
             policy: Default::default(),
+            #[cfg(feature = "volumes")]
+            volume: None,
         };
         let (obj, spec) = request(json!({}));
         let decide = |a: &Account, admin, spec: &Launch| {

@@ -10,6 +10,7 @@ pub(crate) mod lifecycle;
     feature = "terminal",
     feature = "previews",
     feature = "member",
+    feature = "volumes",
     feature = "lifecycle"
 ))]
 mod live;
@@ -26,6 +27,8 @@ mod tasks;
 #[cfg(feature = "terminal")]
 mod terminal;
 mod transfer;
+#[cfg(feature = "volumes")]
+pub(crate) mod volumes;
 use super::*;
 use cells_controller::pg;
 use cells_core::{
@@ -953,6 +956,10 @@ where
         {
             return template_preview(&hub, &actor, &account, key, &bytes);
         }
+        #[cfg(feature = "volumes")]
+        if let Some(route) = volumes::Route::parse(head.uri.path()) {
+            return route.serve(&hub, &actor, &roster, head.method.as_str(), key, &bytes);
+        }
         #[cfg(feature = "policy")]
         if head.uri.path() == policy::PATH {
             return policy::serve(&hub, &actor, &roster, head.method.as_str(), key, &bytes);
@@ -1045,6 +1052,8 @@ pub(super) fn start(listener: TcpListener, hub: Arc<Hub>) -> io::Result<()> {
     let accounts = Arc::new(roster(&hub)?);
     #[cfg(feature = "policy")]
     hub.policy.validate(&accounts, hub.writer.as_ref())?;
+    #[cfg(feature = "volumes")]
+    volumes::validate(&hub, &accounts)?;
     let maintenance = Arc::downgrade(&hub);
     thread::spawn(move || {
         while let Some(hub) = maintenance.upgrade() {
@@ -1197,6 +1206,8 @@ pub(crate) mod tests {
             lifecycle: Default::default(),
             #[cfg(feature = "policy")]
             policy: Default::default(),
+            #[cfg(feature = "volumes")]
+            volume: None,
         }
     }
 

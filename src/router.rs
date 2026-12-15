@@ -285,7 +285,9 @@ impl Router<'_> {
                 };
                 c.reserve(name, destination).map_err(error)?;
                 let reply = (self.send)(destination, args).map_err(|e| {
-                    if e["admission_refused"] == true && matches!(args[0], "run" | "create") {
+                    if e["admission_refused"] == true
+                        && matches!(args[0], "run" | "create" | "clone")
+                    {
                         json!({"host":destination,"error":e["error"],"admission_refused":true})
                     } else {
                         json!({

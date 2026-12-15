@@ -7,6 +7,7 @@ pub mod lifecycle;
     feature = "terminal",
     feature = "previews",
     feature = "member",
+    feature = "volumes",
     feature = "lifecycle"
 ))]
 mod live;
@@ -27,6 +28,8 @@ pub mod tasks;
 #[cfg(feature = "terminal")]
 mod terminal;
 mod upload;
+#[cfg(feature = "volumes")]
+pub mod volumes;
 pub use sandboxes::{WORKSPACE_AGENT_LIMIT, WorkspaceAgent};
 pub const TRANSFER_CHUNK: usize = 49152;
 use postgres::{Client, config::SslMode};
@@ -521,7 +524,14 @@ fn claim(
         let cap = admission(&mut tx, actor, quota)
             .map_err(|_| json!({"error":"quota unavailable","request_id":token}))?;
         if cap.blocked() {
-            tx.execute("UPDATE operations SET state='unconfirmed',finished_at=clock_timestamp() WHERE request_id=$1",&[&token]).map_err(failure)?;
+            // A quota denial never reaches a worker. Keep the spent key
+            // without shadowing an existing Cell with the same launch name.
+            tx.execute(
+                "UPDATE operations SET state='unconfirmed',verb=verb || '-refused',
+                        finished_at=clock_timestamp() WHERE request_id=$1",
+                &[&token],
+            )
+            .map_err(failure)?;
             tx.commit().map_err(failure)?;
             let reason = if cap.paused {
                 "launches paused"
@@ -689,11 +699,11 @@ pub fn operate(
     };
     let mut db = connect(dir).map_err(unavailable)?;
     let target = explicit.filter(|s| router.hosts.iter().any(|h| h == s));
+    let launch = Launch::of(command);
     let cid = command
         .get(1)
         .map(|s| s.split_once('@').map_or(*s, |(id, _)| id))
-        .filter(|s| cell_id(s));
-    let launch = Launch::of(command);
+        .filter(|s| launch.is_none() && cell_id(s));
     claim(
         &mut db,
         token,
@@ -704,14 +714,16 @@ pub fn operate(
         cid,
         launch,
     )?;
-    // A local routing error cannot have removed the Cell. Once transport
-    // starts only a definitive refusal can establish that fact.
-    let attempted = std::sync::atomic::AtomicBool::new(false);
+    // Inventory and placement probes cannot perform the requested
+    // mutation. Only the transport can prove a job never left its queue.
+    let dispatched = std::sync::atomic::AtomicBool::new(false);
     let send = |host: &str, command: &[&str]| {
-        if command.first() == Some(&"delete") {
-            attempted.store(true, std::sync::atomic::Ordering::Relaxed);
+        let result = (router.send)(host, command);
+        if command.first() == Some(&verb) && !result.as_ref().is_err_and(|e| e["not_sent"] == true)
+        {
+            dispatched.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        (router.send)(host, command)
+        result
     };
     let mut result = match crate::sites::select(command, router.hosts, explicit, sites) {
         Ok((forward, hosts)) => crate::router::Router {
@@ -722,14 +734,17 @@ pub fn operate(
         .execute(&forward, explicit),
         Err(e) => Err(json!({"error":e})),
     };
-    let release = principal.0 != "operator"
-        && matches!(verb, "run" | "create")
-        && result.as_ref().is_err_and(crate::rejection::no_allocation);
-    let refused = verb == "delete"
+    let sent = dispatched.load(std::sync::atomic::Ordering::Relaxed);
+    // A refused operator launch has no reservation, but recording it as
+    // ambiguous would still shadow the real Cell with the same name.
+    let refused_launch = matches!(verb, "run" | "create" | "clone")
         && result.as_ref().is_err_and(|e| {
-            !attempted.load(std::sync::atomic::Ordering::Relaxed)
-                || crate::rejection::delete_refused(e)
+            !sent || (e.get("host").is_some() && crate::rejection::no_allocation(e))
         });
+    let refused = matches!(verb, "start" | "stop" | "delete")
+        && result
+            .as_ref()
+            .is_err_and(|e| !sent || (verb == "delete" && crate::rejection::delete_refused(e)));
     let reply = match &mut result {
         Ok(v) | Err(v) => v,
     };
@@ -747,7 +762,10 @@ pub fn operate(
         reply["request_id"] = json!(token)
     }
     if refused {
-        finish_refused_delete(&mut db, token)?;
+        if let Some(object) = reply.as_object_mut() {
+            object.remove("not_sent");
+        }
+        finish_refused_transition(&mut db, token, verb)?;
         return result;
     }
     let status = if result.is_ok() { "ok" } else { "unconfirmed" };
@@ -757,7 +775,7 @@ pub fn operate(
         host.as_deref(),
         cell.as_deref(),
         status,
-        release,
+        refused_launch,
         None,
     )?;
     result
@@ -765,11 +783,12 @@ pub fn operate(
 
 // Keep the intent and the spent request ID. This operation did not run,
 // so it cannot change boot history or block a later inventory expiry.
-fn finish_refused_delete(db: &mut Client, token: &str) -> Result<(), Value> {
+fn finish_refused_transition(db: &mut Client, token: &str, verb: &str) -> Result<(), Value> {
     match db.execute(
-        "UPDATE operations SET verb='delete-refused',state='unconfirmed',
-         finished_at=clock_timestamp() WHERE request_id=$1 AND verb='delete' AND state='dispatched'",
-        &[&token]
+        "UPDATE operations SET verb=verb || CASE WHEN verb='delete' THEN '-refused' ELSE '-unsent' END,
+         state='unconfirmed', finished_at=clock_timestamp() WHERE request_id=$1 AND verb=$2
+         AND verb IN ('start','stop','delete') AND state='dispatched'",
+        &[&token,&verb]
     ){
         Ok(1)=>Ok(()),
         _=>Err(json!({"error":"outcome unconfirmed","request_id":token}))
@@ -784,16 +803,25 @@ fn finish(
     host: Option<&str>,
     cell: Option<&str>,
     status: &str,
-    release: bool,
+    refused_launch: bool,
     put_digest: Option<&[u8]>,
 ) -> Result<(), Value> {
     let uncertain = |_: postgres::Error| json!({"error":"outcome unconfirmed","request_id":token});
     let mut tx = db.transaction().map_err(uncertain)?;
-    if tx.execute("UPDATE operations SET host=$2,cell_id=$3,state=$4,put_digest=$5,finished_at=clock_timestamp() WHERE request_id=$1",
-        &[&token,&host,&cell,&status,&put_digest]).map_err(uncertain)? != 1 {
+    if tx
+        .execute(
+            "UPDATE operations SET host=$2,cell_id=$3,state=$4,put_digest=$5,
+        verb=CASE WHEN $6 AND $3::text IS NULL AND verb IN ('create','run','clone')
+                  THEN verb || '-refused' ELSE verb END,
+        finished_at=clock_timestamp() WHERE request_id=$1",
+            &[&token, &host, &cell, &status, &put_digest, &refused_launch],
+        )
+        .map_err(uncertain)?
+        != 1
+    {
         return Err(json!({"error":"outcome unconfirmed","request_id":token}));
     }
-    if release {
+    if refused_launch {
         tx.execute("UPDATE ownership SET released_at=clock_timestamp() WHERE request_id=$1 AND cell_id IS NULL",
             &[&token]).map_err(uncertain)?;
     }
@@ -1073,5 +1101,7 @@ mod tests {
         lifecycle::test_actions(&writer, &mut ledger);
         #[cfg(feature = "policy")]
         policy::test_policies(&writer, &mut ledger, dir);
+        #[cfg(feature = "volumes")]
+        volumes::test_volumes(&writer);
     }
 }

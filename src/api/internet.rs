@@ -348,6 +348,8 @@ mod tests {
             lifecycle: Default::default(),
             #[cfg(feature = "policy")]
             policy: Default::default(),
+            #[cfg(feature = "volumes")]
+            volume: None,
         };
         let name = "sandbox-0123456789ab";
         let (obj, spec) = request(json!({}));
