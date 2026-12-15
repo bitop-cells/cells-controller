@@ -6,12 +6,15 @@
 //! to the authenticated member `actor`.
 use super::*;
 use cells_core::net_plane::{
-    AlertRuleConfig, BackupStatusRecord, EgressPolicy, ProjectMeshSummary, WgPeer, valid_net_id,
+    AlertRuleConfig, BackupStatusRecord, EgressPolicy, ProjectMeshSummary, WgPeer, WgPeerStatus,
+    valid_net_id,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const ADMIN_EGRESS: &str = "/v1/admin/network/egress";
 const ADMIN_WG: &str = "/v1/admin/network/wireguard";
+const ADMIN_WG_BOOTSTRAP: &str = "/v1/admin/network/wireguard/bootstrap";
+const ADMIN_WG_SYNC: &str = "/v1/admin/network/wireguard/sync";
 const ADMIN_MESHES: &str = "/v1/admin/network/meshes";
 const ADMIN_ALERT_RULES: &str = "/v1/admin/alerts/rules";
 const ADMIN_BACKUPS: &str = "/v1/admin/backups";
@@ -176,6 +179,66 @@ fn serve_admin(
                 match writer.delete_egress_policy(actor, id) {
                     Ok(true) => reply(200, json!({"deleted": id})),
                     Ok(false) => error(404, "not found"),
+                    Err(err) => map_pg_err(err),
+                }
+            }
+            _ => denied(),
+        };
+    }
+
+    if path == ADMIN_WG_BOOTSTRAP {
+        return match method {
+            "POST" => {
+                if !check_optional_key(key) {
+                    return bad();
+                }
+                bootstrap_wireguard_mesh(hub, actor, bytes)
+            }
+            _ => denied(),
+        };
+    }
+
+    if path == ADMIN_WG_SYNC {
+        return match method {
+            "POST" => {
+                if !check_optional_key(key) || !bytes.is_empty() {
+                    return bad();
+                }
+                sync_wireguard_mesh(hub, actor)
+            }
+            _ => denied(),
+        };
+    }
+
+    if let Some(rest) = path.strip_prefix("/v1/admin/network/wireguard/")
+        && let Some(host) = rest.strip_suffix("/config")
+        && !host.contains('/')
+        && valid_net_id(host)
+    {
+        return match method {
+            "GET" => {
+                if key.is_some() || !bytes.is_empty() {
+                    return bad();
+                }
+                let Some(writer) = hub.writer.as_ref() else {
+                    return failed();
+                };
+                match writer.list_wg_peers() {
+                    Ok(peers) => {
+                        let Some(local) = peers.iter().find(|p| p.host == host) else {
+                            return error(404, "not found");
+                        };
+                        let config = render_peer_blocks(host, &peers);
+                        reply(
+                            200,
+                            json!({
+                                "host": local.host,
+                                "mesh_ip": local.mesh_ip,
+                                "public_key": local.public_key,
+                                "config": config,
+                            }),
+                        )
+                    }
                     Err(err) => map_pg_err(err),
                 }
             }
@@ -437,6 +500,302 @@ fn serve_admin(
         }
         (_, ADMIN_EGRESS | ADMIN_WG | ADMIN_MESHES | ADMIN_ALERT_RULES | ADMIN_BACKUPS) => denied(),
         _ => error(404, "unknown route"),
+    }
+}
+
+fn parse_bootstrap_options(bytes: &[u8]) -> Option<(String, u16)> {
+    if bytes.is_empty() {
+        return Some(("10.90.0".into(), 51820));
+    }
+    let val: Value = serde_json::from_slice(bytes).ok()?;
+    let obj = val.as_object()?;
+    for k in obj.keys() {
+        if k != "subnet_prefix" && k != "listen_port" {
+            return None;
+        }
+    }
+    let prefix = match obj.get("subnet_prefix") {
+        Some(v) => v.as_str()?.to_owned(),
+        None => "10.90.0".into(),
+    };
+    let octets: Vec<&str> = prefix.split('.').collect();
+    if octets.len() != 3 || octets.iter().any(|o| o.parse::<u8>().is_err()) {
+        return None;
+    }
+    let port = match obj.get("listen_port") {
+        Some(v) => u16::try_from(v.as_u64()?).ok()?,
+        None => 51820,
+    };
+    if port == 0 {
+        return None;
+    }
+    Some((prefix, port))
+}
+
+fn render_peer_blocks(local_host: &str, peers: &[WgPeer]) -> String {
+    let mut out = String::new();
+    for peer in peers {
+        if peer.host == local_host {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&format!("# host: {}\n[Peer]\n", peer.host));
+        out.push_str(&format!("PublicKey = {}\n", peer.public_key));
+        out.push_str(&format!("AllowedIPs = {}\n", peer.allowed_ips.join(", ")));
+        if peer.direct_routing_enabled
+            && let Some(ep) = &peer.endpoint
+        {
+            out.push_str(&format!("Endpoint = {}\n", ep));
+        }
+        out.push_str("PersistentKeepalive = 25\n");
+    }
+    out
+}
+
+fn sync_wireguard_mesh_data(hub: &Hub, actor: &str) -> Result<(Vec<WgPeer>, Vec<Value>), Answer> {
+    let Some(writer) = hub.writer.as_ref() else {
+        return Err(failed());
+    };
+    let peers = match writer.list_wg_peers() {
+        Ok(list) => list,
+        Err(err) => return Err(map_pg_err(err)),
+    };
+    let Some(ts) = now_secs() else {
+        return Err(failed());
+    };
+    let mut results = Vec::new();
+    let mut updated_peers = Vec::new();
+
+    for peer in &peers {
+        let listen_port = peer
+            .endpoint
+            .as_deref()
+            .and_then(|ep| ep.rsplit_once(':'))
+            .and_then(|(_, p)| p.parse::<u16>().ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(51820);
+
+        let remote_peers: Vec<Value> = peers
+            .iter()
+            .filter(|other| other.host != peer.host)
+            .map(|other| {
+                json!({
+                    "host": other.host,
+                    "public_key": other.public_key,
+                    "endpoint": if other.direct_routing_enabled { other.endpoint.clone() } else { None },
+                    "allowed_ips": other.allowed_ips,
+                })
+            })
+            .collect();
+
+        let spec = json!({
+            "mesh_ip": peer.mesh_ip,
+            "listen_port": listen_port,
+            "peers": remote_peers,
+        })
+        .to_string();
+
+        if !hub.hosts.iter().any(|h| h == &peer.host) {
+            results.push(json!({
+                "host": peer.host,
+                "synced": false,
+                "applied": false,
+                "error": "host not enrolled on controller",
+            }));
+            updated_peers.push(peer.clone());
+            continue;
+        }
+
+        match hub.send(&peer.host, &["wg-sync", &spec]) {
+            Ok(reply_val) => {
+                let applied = reply_val["applied"].as_bool().unwrap_or(false);
+                let interface_up = reply_val["interface_up"].as_bool().unwrap_or(false);
+                let latest_handshake = reply_val["latest_handshake"].as_u64();
+                let mut next = peer.clone();
+                next.updated_at = ts;
+                next.last_handshake_at = latest_handshake.or(peer.last_handshake_at);
+                next.status = if applied && interface_up {
+                    WgPeerStatus::Healthy
+                } else {
+                    WgPeerStatus::Pending
+                };
+                if let Ok(saved) = writer.upsert_wg_peer(actor, &next) {
+                    updated_peers.push(saved);
+                } else {
+                    updated_peers.push(next);
+                }
+                results.push(json!({
+                    "host": peer.host,
+                    "synced": true,
+                    "applied": applied,
+                    "interface_up": interface_up,
+                    "config_staged": reply_val["config_staged"].as_bool().unwrap_or(false),
+                    "peers_configured": reply_val["peers_configured"].as_u64().unwrap_or(0),
+                }));
+            }
+            Err(err_val) => {
+                let mut next = peer.clone();
+                next.updated_at = ts;
+                next.status = WgPeerStatus::Degraded;
+                let _ = writer.upsert_wg_peer(actor, &next);
+                updated_peers.push(next);
+                results.push(json!({
+                    "host": peer.host,
+                    "synced": false,
+                    "applied": false,
+                    "error": err_val["error"].as_str().unwrap_or("worker sync failed"),
+                }));
+            }
+        }
+    }
+
+    Ok((updated_peers, results))
+}
+
+fn sync_wireguard_mesh(hub: &Hub, actor: &str) -> Answer {
+    match sync_wireguard_mesh_data(hub, actor) {
+        Ok((updated_peers, results)) => {
+            reply(200, json!({"peers": updated_peers, "results": results}))
+        }
+        Err(ans) => ans,
+    }
+}
+
+fn bootstrap_wireguard_mesh(hub: &Hub, actor: &str, bytes: &[u8]) -> Answer {
+    let Some((subnet_prefix, listen_port)) = parse_bootstrap_options(bytes) else {
+        return bad();
+    };
+    let Some(writer) = hub.writer.as_ref() else {
+        return failed();
+    };
+    let Some(ts) = now_secs() else {
+        return failed();
+    };
+    let existing = match writer.list_wg_peers() {
+        Ok(list) => list,
+        Err(err) => return map_pg_err(err),
+    };
+    let mut used_ips: std::collections::BTreeSet<String> =
+        existing.iter().map(|p| p.mesh_ip.clone()).collect();
+    let mut next_octet: u8 = 1;
+    let mut discovered = Vec::new();
+
+    let mut hosts = hub.hosts.clone();
+    hosts.sort();
+
+    for host in &hosts {
+        let site = hub.sites.as_ref().and_then(|s| s.get(host));
+        let region = site
+            .and_then(|s| s["region"].as_str())
+            .filter(|s| valid_net_id(s))
+            .unwrap_or("default")
+            .to_owned();
+        let zone = site
+            .and_then(|s| s["zone"].as_str())
+            .filter(|s| valid_net_id(s))
+            .unwrap_or("default")
+            .to_owned();
+        let pool = site
+            .and_then(|s| s["pool"].as_str())
+            .filter(|s| valid_net_id(s))
+            .unwrap_or("default")
+            .to_owned();
+
+        let status_val = match hub.send(host, &["wg-status"]) {
+            Ok(v) => v,
+            Err(err_val) => {
+                discovered.push(json!({
+                    "host": host,
+                    "enrolled": false,
+                    "error": err_val["error"].as_str().unwrap_or("wg-status failed"),
+                }));
+                continue;
+            }
+        };
+
+        let Some(pubkey) = status_val["public_key"]
+            .as_str()
+            .filter(|k| cells_core::net_plane::valid_wg_public_key(k))
+        else {
+            discovered.push(json!({
+                "host": host,
+                "enrolled": false,
+                "wg_installed": status_val["wg_installed"].as_bool().unwrap_or(false),
+                "error": "worker reported no WireGuard public key (install wireguard-tools)",
+            }));
+            continue;
+        };
+
+        let prior = existing.iter().find(|p| p.host == *host);
+        let mesh_ip = if let Some(prev) = prior {
+            prev.mesh_ip.clone()
+        } else {
+            let mut candidate = String::new();
+            while next_octet < 254 {
+                let ip = format!("{subnet_prefix}.{next_octet}");
+                next_octet = next_octet.saturating_add(1);
+                if !used_ips.contains(&ip) {
+                    used_ips.insert(ip.clone());
+                    candidate = ip;
+                    break;
+                }
+            }
+            if candidate.is_empty() {
+                return error(409, "subnet exhausted");
+            }
+            candidate
+        };
+
+        let detected_ip = status_val["detected_ip"].as_str();
+        let endpoint = detected_ip
+            .map(|ip| format!("{ip}:{listen_port}"))
+            .filter(|ep| cells_core::net_plane::valid_endpoint(ep))
+            .or_else(|| prior.and_then(|p| p.endpoint.clone()));
+        let direct_routing_enabled = endpoint.is_some();
+        let allowed_ips = vec![format!("{mesh_ip}/32")];
+        let interface_up = status_val["interface_up"].as_bool().unwrap_or(false);
+        let peer = WgPeer {
+            host: host.clone(),
+            region,
+            zone,
+            pool,
+            public_key: pubkey.to_owned(),
+            endpoint,
+            mesh_ip: mesh_ip.clone(),
+            allowed_ips,
+            last_handshake_at: status_val["latest_handshake"].as_u64(),
+            rtt_ms: prior.and_then(|p| p.rtt_ms),
+            direct_routing_enabled,
+            status: if interface_up {
+                WgPeerStatus::Healthy
+            } else {
+                WgPeerStatus::Pending
+            },
+            updated_at: ts,
+        };
+        match writer.upsert_wg_peer(actor, &peer) {
+            Ok(_) => discovered.push(json!({
+                "host": host,
+                "enrolled": true,
+                "mesh_ip": mesh_ip,
+                "public_key": pubkey,
+            })),
+            Err(err) => return map_pg_err(err),
+        }
+    }
+
+    match sync_wireguard_mesh_data(hub, actor) {
+        Ok((updated_peers, results)) => reply(
+            200,
+            json!({
+                "peers": updated_peers,
+                "results": results,
+                "discovered": discovered,
+            }),
+        ),
+        Err(ans) => ans,
     }
 }
 
