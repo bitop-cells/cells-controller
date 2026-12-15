@@ -6,6 +6,7 @@ publish = false
 repository = "https://github.com/bitop-cells/cells-controller"
 
 [features]
+budgets = ["pg"]
 snapshots = ["pg", "cells-core/snapshots"]
 volumes = ["pg", "cells-core/volumes"]
 templates = ["pg"]

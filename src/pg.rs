@@ -1,5 +1,7 @@
 //! PostgreSQL storage for the single-writer service. Connections use
 //! verified server names and the dedicated CNPG CA. No URI in argv or logs.
+#[cfg(feature = "budgets")]
+pub mod budgets;
 pub mod connections;
 #[cfg(feature = "lifecycle")]
 pub mod lifecycle;
@@ -153,8 +155,13 @@ impl Writer {
             return Err(io::Error::other("another controller holds the writer lock"));
         }
         Ledger::initialize(dir)?;
-        #[cfg(not(feature = "policy"))]
-        refuse_active_policy(&mut db)?;
+        let api = std::env::var_os("CELLS_API").is_some();
+        if !cfg!(feature = "policy") || !api {
+            refuse_active_policy(&mut db)?;
+        }
+        if !cfg!(feature = "budgets") || !api {
+            refuse_active_budgets(&mut db)?;
+        }
         let dir = dir.to_owned();
         Ok(Self(
             std::sync::Mutex::new(db),
@@ -173,6 +180,15 @@ impl Writer {
 
     pub fn quota_full(&self, actor: &str, quota: u16) -> io::Result<bool> {
         Ok(self.runner_admission(actor, quota)?.blocked())
+    }
+    #[cfg(not(feature = "budgets"))]
+    pub fn preview_admission(
+        &self,
+        actor: &str,
+        quota: u16,
+        _spec: &cells_core::compute::Launch,
+    ) -> io::Result<(Admission, bool)> {
+        self.runner_admission(actor, quota).map(|cap| (cap, true))
     }
     /// Guest chunks are frequent. Resolve ownership and record the same
     /// claim/finish transitions on the existing writer connection. Never
@@ -276,7 +292,6 @@ impl Writer {
 }
 // A standard build must not silently lift an administrator's restrictions.
 // Older installations have no policy table, and need no schema update.
-#[cfg(any(not(feature = "policy"), test))]
 fn refuse_active_policy(db: &mut Client) -> io::Result<()> {
     let installed: bool = db
         .query_one(
@@ -299,6 +314,27 @@ fn refuse_active_policy(db: &mut Client) -> io::Result<()> {
     }
     Ok(())
 }
+fn refuse_active_budgets(db: &mut Client) -> io::Result<()> {
+    let installed: bool = db
+        .query_one(
+            "SELECT to_regclass('team_budget_versions') IS NOT NULL",
+            &[],
+        )
+        .map_err(db_error)?
+        .get(0);
+    if installed && db.query_one(
+        "SELECT coalesce((SELECT policy<>'[]' FROM team_budget_versions ORDER BY revision DESC LIMIT 1),false)
+           OR EXISTS (SELECT FROM team_charges JOIN ownership USING(request_id)
+                       WHERE released_at IS NULL)", &[]
+    ).map_err(db_error)?.get::<_, bool>(0)
+    {
+        return Err(io::Error::other(
+            "drain and retire team budgets before disabling support",
+        ));
+    }
+    Ok(())
+}
+
 fn initialize_schema(db: &mut Client) -> io::Result<()> {
     db.batch_execute(include_str!("ledger.sql"))
         .map_err(db_error)?;
@@ -307,6 +343,9 @@ fn initialize_schema(db: &mut Client) -> io::Result<()> {
         .map_err(db_error)?;
     #[cfg(feature = "policy")]
     db.batch_execute(include_str!("pg/policy.sql"))
+        .map_err(db_error)?;
+    #[cfg(feature = "budgets")]
+    db.batch_execute(include_str!("pg/budgets.sql"))
         .map_err(db_error)?;
     Ok(())
 }
@@ -506,6 +545,33 @@ fn claim(
     cid: Option<&str>,
     launch: Option<Launch<'_>>,
 ) -> Result<(), Value> {
+    claim_with_cost(
+        db,
+        token,
+        actor,
+        quota,
+        verb,
+        target,
+        cid,
+        launch,
+        Err("missing launch profile"),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn claim_with_cost(
+    db: &mut Client,
+    token: &str,
+    actor: &str,
+    quota: u16,
+    verb: &str,
+    target: Option<&str>,
+    cid: Option<&str>,
+    launch: Option<Launch<'_>>,
+    cost: Result<cells_core::Resources, &'static str>,
+) -> Result<(), Value> {
+    #[cfg(not(feature = "budgets"))]
+    let _ = cost;
     let failure =
         |_: postgres::Error| json!({"error":"unable to record intent","request_id":token});
     let (network, name) = (launch.map(|l| l.network), launch.map(|l| l.name));
@@ -517,7 +583,9 @@ fn claim(
     // An AFTER INSERT trigger takes this lock too late to order the
     // generated sequence against a concurrent member lifecycle intent.
     // Both paths must acquire it before assigning either sequence.
-    if matches!(verb, "start" | "stop" | "delete") {
+    if matches!(verb, "start" | "stop" | "delete")
+        || (cfg!(feature = "budgets") && matches!(verb, "run" | "create"))
+    {
         tx.query_one("SELECT pg_advisory_xact_lock(438496305003)", &[])
             .map_err(failure)?;
     }
@@ -529,8 +597,18 @@ fn claim(
         // The audit trigger holds a transaction lock through this count and insert.
         let cap = admission(&mut tx, actor, quota)
             .map_err(|_| json!({"error":"quota unavailable","request_id":token}))?;
-        if cap.blocked() {
-            // A quota denial never reaches a worker. Keep the spent key
+        #[cfg(feature = "budgets")]
+        let budget = budgets::assess(&mut tx, actor, cost)
+            .map_err(|_| json!({"error":"quota unavailable","request_id":token}))?;
+        let refusal = cap.blocked().then_some(if cap.paused {
+            "launches paused"
+        } else {
+            "quota exceeded"
+        });
+        #[cfg(feature = "budgets")]
+        let refusal = refusal.or_else(|| budget.refusal());
+        if let Some(reason) = refusal {
+            // A local refusal never reaches a worker. Keep the spent key
             // without shadowing an existing Cell with the same launch name.
             tx.execute(
                 "UPDATE operations SET state='unconfirmed',verb=verb || '-refused',
@@ -539,11 +617,6 @@ fn claim(
             )
             .map_err(failure)?;
             tx.commit().map_err(failure)?;
-            let reason = if cap.paused {
-                "launches paused"
-            } else {
-                "quota exceeded"
-            };
             return Err(json!({"error":reason,"request_id":token}));
         }
         tx.execute(
@@ -551,6 +624,8 @@ fn claim(
             &[&token, &actor],
         )
         .map_err(failure)?;
+        #[cfg(feature = "budgets")]
+        budget.reserve(&mut tx, token).map_err(failure)?;
     }
     tx.commit().map_err(failure)
 }
@@ -703,6 +778,12 @@ pub fn operate(
         ["host", op @ ("drain" | "resume"), _] => *op,
         _ => return Err(json!({"error":"invalid operation"})),
     };
+    // The legacy operator clone has no ownership reservation. Agent
+    // snapshot launches always enter through the accounted run command.
+    #[cfg(feature = "budgets")]
+    if verb == "clone" && principal.0 != "operator" {
+        return Err(json!({"error":"operator only"}));
+    }
     let mut db = connect(dir).map_err(unavailable)?;
     let target = explicit.filter(|s| router.hosts.iter().any(|h| h == s));
     let launch = Launch::of(command);
@@ -710,7 +791,11 @@ pub fn operate(
         .get(1)
         .map(|s| s.split_once('@').map_or(*s, |(id, _)| id))
         .filter(|s| launch.is_none() && cell_id(s));
-    claim(
+    #[cfg(feature = "budgets")]
+    let cost = crate::sites::launch_cost(command);
+    #[cfg(not(feature = "budgets"))]
+    let cost = Err("team budgets disabled");
+    claim_with_cost(
         &mut db,
         token,
         principal.0,
@@ -719,6 +804,7 @@ pub fn operate(
         target,
         cid,
         launch,
+        cost,
     )?;
     // Inventory and placement probes cannot perform the requested
     // mutation. Only the transport can prove a job never left its queue.
@@ -1111,5 +1197,9 @@ mod tests {
         volumes::test_volumes(&writer);
         #[cfg(feature = "snapshots")]
         snapshots::test_snapshots(&writer);
+        #[cfg(feature = "budgets")]
+        budgets::test_races(&writer, dir);
+        #[cfg(feature = "budgets")]
+        budgets::test_budgets(&writer, dir);
     }
 }

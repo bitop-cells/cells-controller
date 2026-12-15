@@ -1,6 +1,10 @@
 //! Private HTTPS adapter. Roles come from pinned certificates, never headers.
 //! No endpoint accepts arbitrary argv. Each connection serves a single request.
+#[cfg(feature = "budgets")]
+mod budgets;
 mod connections;
+#[cfg(feature = "budgets")]
+mod identities;
 #[cfg(feature = "insights")]
 mod insights;
 mod internet;
@@ -161,14 +165,47 @@ fn validate_compute_owners(map: &Roster) -> io::Result<()> {
     }
     Ok(())
 }
-fn roster(hub: &Hub) -> io::Result<Roster> {
+struct Accounts {
+    roster: Arc<Roster>,
+    #[cfg(feature = "budgets")]
+    initial: BTreeMap<String, Vec<u8>>,
+    #[cfg(feature = "budgets")]
+    rotation: Option<Vec<u8>>,
+}
+#[cfg(feature = "budgets")]
+fn calendar(dir: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::read(dir.join("rotation.json")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        result => result.map(Some),
+    }
+}
+
+fn roster(hub: &Hub) -> io::Result<Accounts> {
     let dir = &hub.credentials;
-    let mut map: Roster = serde_json::from_slice(&fs::read(dir.join("accounts.json"))?)?;
+    let bytes = fs::read(dir.join("accounts.json"))?;
+    #[cfg(feature = "budgets")]
+    let mut map = identities::decode(&bytes)?;
+    #[cfg(not(feature = "budgets"))]
+    let mut map: Roster = serde_json::from_slice(&bytes)?;
     if map.len() > 32 {
         return Err(fail("too many accounts"));
     }
     let mut seen = hub.pins.clone();
     seen.push(hub.operator.clone());
+    #[cfg(feature = "budgets")]
+    let mut initial = hub
+        .hosts
+        .iter()
+        .cloned()
+        .zip(hub.pins.clone())
+        .collect::<BTreeMap<_, _>>();
+    #[cfg(feature = "budgets")]
+    if initial
+        .insert("operator".into(), hub.operator.clone())
+        .is_some()
+    {
+        return Err(fail("ambiguous credential name"));
+    }
     for (name, acct) in &map {
         if !cells_core::compute::label(name) || name == "operator" || !acct.valid_for_roster() {
             return Err(fail("invalid account policy"));
@@ -177,8 +214,16 @@ fn roster(hub: &Hub) -> io::Result<Roster> {
         if seen.contains(&pin) {
             return Err(fail("duplicate role pin"));
         }
+        #[cfg(feature = "budgets")]
+        if initial.insert(format!("api-{name}"), pin.clone()).is_some() {
+            return Err(fail("ambiguous credential name"));
+        }
         seen.push(pin);
     }
+    #[cfg(feature = "budgets")]
+    let rotation = calendar(dir)?;
+    #[cfg(feature = "budgets")]
+    identities::validate_calendar(rotation.as_deref().unwrap_or(b"{}"), &initial)?;
     tasks::configure(&mut map)?;
     validate_compute_owners(&map)?;
     map.insert(
@@ -192,17 +237,33 @@ fn roster(hub: &Hub) -> io::Result<Roster> {
             grant: None,
         },
     );
-    Ok(map)
+    Ok(Accounts {
+        roster: Arc::new(map),
+        #[cfg(feature = "budgets")]
+        initial,
+        #[cfg(feature = "budgets")]
+        rotation,
+    })
 }
-fn authenticate(hub: &Hub, map: &Roster, cert: &[u8]) -> io::Result<String> {
+fn authenticate(hub: &Hub, accounts: &Accounts, cert: &[u8]) -> io::Result<String> {
     let pins = link::PinSet::load(&hub.credentials)?;
-    for name in map.keys() {
+    // Scheduled activation still uses the current time. Replacing an
+    // identity or its calendar requires revalidating the budget roster.
+    #[cfg(feature = "budgets")]
+    if calendar(&hub.credentials)? != accounts.rotation {
+        return Err(fail("credential calendar changed"));
+    }
+    for name in accounts.roster.keys() {
         let key = if name == "operator" {
             "operator".to_string()
         } else {
             format!("api-{name}")
         };
         let der = fs::read(hub.credentials.join(format!("{key}.der")))?;
+        #[cfg(feature = "budgets")]
+        if accounts.initial.get(&key) != Some(&der) {
+            return Err(fail("credential pin changed"));
+        }
         if pins.matches(&key, &der, cert) {
             return Ok(name.clone());
         }
@@ -394,10 +455,10 @@ fn assess(
     let Some(writer) = hub.writer.as_ref() else {
         return failed();
     };
-    let result = match writer.runner_admission(actor, account.quota) {
+    let result = match writer.preview_admission(actor, account.quota, &spec) {
         Err(_) => return error(503, "quota unavailable"),
-        Ok(cap) if cap.paused => Assessment::blocked(Constraint::RunnerPolicy),
-        Ok(cap) if cap.used >= i64::from(cap.quota) => {
+        Ok((cap, _)) if cap.paused => Assessment::blocked(Constraint::RunnerPolicy),
+        Ok((cap, fits)) if !fits || cap.used >= i64::from(cap.quota) => {
             Assessment::blocked(Constraint::QuotaExceeded)
         }
         Ok(_) => placement(
@@ -1058,13 +1119,23 @@ where
     .unwrap_or_else(|_| failed()))
 }
 pub(super) fn start(listener: TcpListener, hub: Arc<Hub>) -> io::Result<()> {
-    let accounts = Arc::new(roster(&hub)?);
+    let identities = Arc::new(roster(&hub)?);
+    let accounts = identities.roster.clone();
     #[cfg(feature = "policy")]
     hub.policy.validate(&accounts, hub.writer.as_ref())?;
     #[cfg(feature = "snapshots")]
     snapshots::validate(&hub, &accounts)?;
     #[cfg(feature = "volumes")]
     volumes::validate(&hub, &accounts)?;
+    #[cfg(feature = "budgets")]
+    {
+        let writer = hub
+            .writer
+            .as_ref()
+            .ok_or_else(|| fail("team budgets require PostgreSQL"))?;
+        let teams = budgets::load(&hub.state, &accounts, &writer.budget_ledger()?)?;
+        writer.configure_budgets(teams.as_deref())?;
+    }
     let maintenance = Arc::downgrade(&hub);
     thread::spawn(move || {
         while let Some(hub) = maintenance.upgrade() {
@@ -1095,6 +1166,7 @@ pub(super) fn start(listener: TcpListener, hub: Arc<Hub>) -> io::Result<()> {
                 };
                 let hub = hub.clone();
                 let map = accounts.clone();
+                let auth_map = identities.clone();
                 let listener_config = listener_config.clone();
                 tokio::spawn(async move {
                     let _slot = slot;
@@ -1120,7 +1192,6 @@ pub(super) fn start(listener: TcpListener, hub: Arc<Hub>) -> io::Result<()> {
                     };
                     let auth_hub = hub.clone();
                     let cert = cert.clone();
-                    let auth_map = map.clone();
                     let Ok(Ok(actor)) = tokio::task::spawn_blocking(move || {
                         authenticate(&auth_hub, &auth_map, cert.as_ref())
                     })

@@ -33,6 +33,38 @@ impl Sites {
     }
 }
 
+fn separate<'a>(
+    flags: &[&'a str],
+    forward: &mut Vec<&'a str>,
+) -> Result<BTreeMap<&'a str, &'a str>, &'static str> {
+    let mut query = BTreeMap::new();
+    for pair in flags.chunks(2) {
+        let [key, val] = pair else {
+            return Err("missing flag value");
+        };
+        if let Some(k) = key.strip_prefix("--").filter(|k| KEYS.contains(k)) {
+            if !label(val) || query.insert(k, *val).is_some() {
+                return Err("invalid or repeated placement filter");
+            }
+        } else {
+            forward.extend_from_slice(pair)
+        }
+    }
+    Ok(query)
+}
+
+/// Admission needs the same launch options even when no site can serve
+/// them. Placement runs after the request key has been claimed.
+#[cfg(feature = "budgets")]
+pub(crate) fn launch_cost(args: &[&str]) -> Result<cells_core::Resources, &'static str> {
+    let ["run" | "create", name, flags @ ..] = args else {
+        return Err("missing launch profile");
+    };
+    let mut options = Vec::new();
+    separate(flags, &mut options)?;
+    cells_core::compute::Launch::parse(name, &options).map(|launch| launch.cost())
+}
+
 /// Preserve the original order for equal-capacity hosts. The host sees only
 /// Launch options. In particular, never interpret exec arguments as filters.
 pub fn select<'a>(
@@ -47,20 +79,8 @@ pub fn select<'a>(
         _ => return Ok((args.to_vec(), hosts.to_vec())),
     };
     let (prefix, flags) = args.split_at(split);
-    let mut query = BTreeMap::new();
     let mut forward = prefix.to_vec();
-    for pair in flags.chunks(2) {
-        let [key, val] = pair else {
-            return Err("missing flag value");
-        };
-        if let Some(k) = key.strip_prefix("--").filter(|k| KEYS.contains(k)) {
-            if !label(val) || query.insert(k, *val).is_some() {
-                return Err("invalid or repeated placement filter");
-            }
-        } else {
-            forward.extend_from_slice(pair)
-        }
-    }
+    let mut query = separate(flags, &mut forward)?;
     if sites.is_none() && query.is_empty() {
         return Ok((forward, hosts.to_vec()));
     }

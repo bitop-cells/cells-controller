@@ -216,6 +216,18 @@ fn agent_reply(sequence: u64, echo: u64, verb: &str, reply: Value) -> io::Result
 }
 impl Hub {
     fn load(dir: &Path, state: PathBuf) -> io::Result<Self> {
+        // Never ignore an operator's budget file in a build or listener
+        // configuration that cannot validate it against the private roster.
+        if !cfg!(feature = "budgets") || env::var_os("CELLS_API").is_none() {
+            match state.join("budgets.json").symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                _ => {
+                    return Err(fail(
+                        "team budgets require a budgets build with the private API",
+                    ));
+                }
+            }
+        }
         let hosts: Vec<String> = fs::read_to_string(dir.join("fleet"))?
             .lines()
             .map(str::to_owned)
@@ -631,6 +643,15 @@ fn main() -> io::Result<()> {
     cells_controller::store::Store::open(&hub.state)?;
     link::server(&dir)?;
     let listener = listen("CELLS_LISTEN")?;
+    // Validate private accounts and any ledger restrictions before
+    // accepting a worker connection on the enrollment gateway.
+    #[cfg(feature = "pg")]
+    if env::var_os("CELLS_API").is_some() {
+        if hub.writer.is_none() {
+            return Err(fail("API requires PG"));
+        }
+        api::start(listen("CELLS_API")?, hub.clone())?;
+    }
     if env::var_os("CELLS_GATEWAY").is_some() {
         let gateway = listen("CELLS_GATEWAY")?;
         let worker = hub.clone();
@@ -638,13 +659,6 @@ fn main() -> io::Result<()> {
             let _ = serve(gateway, worker, true);
             std::process::exit(1)
         });
-    }
-    #[cfg(feature = "pg")]
-    if env::var_os("CELLS_API").is_some() {
-        if hub.writer.is_none() {
-            return Err(fail("API requires PG"));
-        }
-        api::start(listen("CELLS_API")?, hub.clone())?;
     }
     serve(listener, hub, false)
 }

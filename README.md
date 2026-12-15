@@ -236,6 +236,80 @@ An empty inventory alone cannot release quota for an unconfirmed member
 deletion. Verify both the unit and the disk before resolving a reservation.
 Keep this experiment out of the standard deployment.
 
+### Shared team budgets in a disposable installation
+
+The optional `budgets` feature adds a second limit across dedicated
+service runners. A team shares capacity. Each runner keeps its own
+quota, member, network approvals and exclusive access to its Cells.
+There is no team API or change to the standard client.
+
+1. Use a disposable PostgreSQL primary, private credentials and test
+   workers. Build with `cargo build --locked --features budgets`.
+   Start with the private API configured and no workers connected.
+   The first start creates an installation ID. Read it in that database
+   with `SELECT ledger_id FROM team_budget_ledger`. Stop the controller.
+2. Put `budgets.json` in `STATE_DIRECTORY`. Use a regular file owned by
+   the directory owner with mode `0600` and no other links. Replace
+   the example ID and names with the ones from your test installation.
+   Each `owner` must match the runner's `compute_owner` in the roster.
+
+```json
+{
+  "version": 1,
+  "ledger_id": "0123456789abcdef0123456789abcdef",
+  "teams": [{
+    "team": "engineering",
+    "cells": 3,
+    "vcpu": 4,
+    "memory_mib": 4096,
+    "scratch_gib": 6,
+    "runners": [
+      {"runner": "build", "owner": "alex"},
+      {"runner": "test", "owner": "sam"}
+    ]
+  }]
+}
+```
+
+3. Restart the controller before connecting the test workers. A team
+   may hold up to its limits in all four columns at once. A nano Cell
+   uses one slot, one vCPU, 768 MiB including host overhead and 1 GiB
+   of scratch. A micro plus a nano would use 5 GiB of scratch here.
+   Another micro would exceed the disk budget despite the free slot.
+4. Check the following read-only query against the test database.
+   Teams without any reservations have no row.
+
+```sql
+SELECT c.team, count(*) AS cells, sum(c.vcpu) AS vcpu,
+       sum(c.memory_mib) AS memory_mib, sum(c.scratch_gib) AS scratch_gib
+FROM team_charges c JOIN ownership o USING (request_id)
+WHERE o.released_at IS NULL
+GROUP BY c.team ORDER BY c.team;
+```
+
+Sort teams and their runners by name. Limit the file to 16 KiB, 16 teams,
+16 runners per team and 64 runner bindings overall. Existing account
+limits also apply. A runner can appear once and cannot hold a task grant.
+Cell and vCPU caps are each 1–128, memory is 768–163840 MiB in 128 MiB
+steps, and scratch is 1–512 GiB. Only new allocations consume the team
+budget. A retained volume or saved snapshot has separate storage limits.
+
+Before changing a team, drain all old and new runners in it. Check stopped
+Cells, pending launches and uncertain deletions. Reconcile worker state
+before resolving an uncertain reservation. Keep both the ledger and
+the file across restarts. Replacing initial pins or the certificate
+calendar also requires a restart. Scheduled rotations still apply.
+
+To retire all limits, drain every team. Restart once with the same
+ledger ID and `"teams": []`. Verify the latest policy in
+`team_budget_versions` is `[]` and the query above returns no rows.
+Then remove the file before starting a standard build. Keep the ledger
+history. Never point an older controller at this test database. A
+matching installation ID cannot prove a restored backup is current.
+
+See [the signed tests](https://github.com/bitop-cells/cells-web#verify-shared-team-budgets)
+for the two-runner race and snapshot launch checks.
+
 ### Runner quotas in the disposable stack
 
 The optional `policy` feature supports [administrator review](https://github.com/bitop-cells/cells-web/blob/main/PORTAL.md#runner-policy-in-the-disposable-stack)

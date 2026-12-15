@@ -22,6 +22,7 @@ cargo test --locked --quiet --features policy --bin cells-controller
 cargo test --locked --quiet --features templates --bin cells-controller
 cargo test --locked --quiet --features volumes --bin cells-controller
 cargo test --locked --quiet --features snapshots --bin cells-controller
+cargo test --locked --quiet --features budgets --bin cells-controller
 python3 -B tests/test_roster.py
 python3 -B tests/test_bootstrap.py
 python3 -B tests/relay.py
@@ -37,3 +38,4 @@ for tool in initdb pg_ctl; do
   command -v "$tool" >/dev/null || { echo "Add PostgreSQL bin to PATH for the isolated database test" >&2; exit 1; }
 done
 cargo test --locked --all-features --lib isolated_postgres_quota_recovery -- --ignored
+cargo test --locked --features budgets --lib isolated_postgres_quota_recovery -- --ignored
