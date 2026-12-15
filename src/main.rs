@@ -57,6 +57,8 @@ impl Session {
 struct Job {
     #[cfg(feature = "previews")]
     preview: Option<Arc<api::previews::Permit>>,
+    #[cfg(feature = "member")]
+    access: Option<Arc<api::member::Dispatch>>,
     advisory: bool,
     read_timeout: Duration,
     args: Vec<String>,
@@ -82,6 +84,8 @@ impl Job {
         let job = Self {
             #[cfg(feature = "previews")]
             preview: None,
+            #[cfg(feature = "member")]
+            access: None,
             advisory,
             read_timeout: Duration::from_secs(read),
             args: args.iter().map(|s| s.to_string()).collect(),
@@ -103,6 +107,8 @@ struct Hub {
     preview_gate: Mutex<()>,
     #[cfg(feature = "previews")]
     app_previews: api::previews::Registry,
+    #[cfg(feature = "member")]
+    member_access: api::member::Registry,
     state: PathBuf,
     credentials: PathBuf,
     pins: Vec<Vec<u8>>,
@@ -172,6 +178,8 @@ impl Hub {
             preview_gate: Mutex::new(()),
             #[cfg(feature = "previews")]
             app_previews: Default::default(),
+            #[cfg(feature = "member")]
+            member_access: api::member::Registry::load(&state)?,
             state,
             credentials: dir.into(),
             pins,
@@ -357,7 +365,14 @@ impl Hub {
                             job.expired(Instant::now())
                                 || !self.app_previews.dispatch(self, alias, p)
                         });
-                        if cancelled || job.expired(Instant::now()) {
+                        let cancelled = cancelled || job.expired(Instant::now());
+                        #[cfg(feature = "member")]
+                        let cancelled = cancelled
+                            || job
+                                .access
+                                .as_ref()
+                                .is_some_and(|a| !a.dispatch(self, alias));
+                        if cancelled {
                             let _ = job
                                 .reply
                                 .send(Err(json!({"error":"host busy; request not sent"})));

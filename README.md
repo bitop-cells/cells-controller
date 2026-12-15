@@ -58,6 +58,27 @@ capture at a time. It sends a bounded document, shuts down its write
 half and expects one PNG followed by EOF. The controller needs no
 browser, Docker access or new network port.
 
+## Temporary member access in isolation
+
+Build the [disposable stack](https://github.com/bitop-cells/cells-web#verify-browser-access)
+with `member`. The standard `pg` build omits the routes. The lab uses a
+separate proof key at `state/member-portal.key`. Without it the controller
+refuses offers and personal access. A member certificate alone cannot
+establish an active portal login.
+
+A linked runner can offer files or a terminal on one generation of an
+offline Ubuntu Cell for 15 to 120 seconds. One login binds the grant.
+Every operation checks the original assignment and worker connection.
+The first successful resume transfers the attachment to the new tab.
+After an uncertain open, recover by reading the existing channel. Never
+resend input to learn whether it arrived.
+
+The registry is in memory. A controller restart, worker replacement or
+a lifecycle change on the worker can invalidate several offers at once.
+Audit rows record the runner, Cell, operation and outcome. They omit login
+bindings, paths, input and output. Follow the
+[wire contract](https://github.com/bitop-cells/cells-docs/blob/main/API.md#experimental-browser-access).
+
 ## Opt-in two-worker relay
 
 The cross-worker library is exercised by `python3 -B tests/relay.py` and

@@ -342,6 +342,8 @@ mod tests {
             preview_gate: Default::default(),
             #[cfg(feature = "previews")]
             app_previews: Default::default(),
+            #[cfg(feature = "member")]
+            member_access: Default::default(),
         };
         let name = "sandbox-0123456789ab";
         let (obj, spec) = request(json!({}));

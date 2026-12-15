@@ -41,20 +41,44 @@ pub(super) fn send_with(
     args: &[&str],
     setup: impl FnOnce(&mut Job),
 ) -> Option<Value> {
+    send_before(
+        hub,
+        host,
+        epoch,
+        args,
+        Instant::now() + Duration::from_secs(9),
+        setup,
+    )
+}
+
+// Dropping a group of grants at sign-out shares one caller deadline.
+// Never leave a queued request eligible after the caller budget is spent.
+pub(super) fn send_before(
+    hub: &Hub,
+    host: &str,
+    epoch: &Arc<()>,
+    args: &[&str],
+    until: Instant,
+    setup: impl FnOnce(&mut Job),
+) -> Option<Value> {
     let (tx, rx) = mpsc::sync_channel(1);
     let (mut job, _) = Job::new(args, false, tx, Instant::now());
     job.until = Instant::now() + Duration::from_secs(2);
     setup(&mut job);
+    job.until = job.until.min(until);
     {
         let mut sessions = hub.sessions.lock().ok()?;
         let s = sessions.get_mut(host)?;
-        if !Arc::ptr_eq(epoch, &s.stream_epoch) {
+        if job.expired(Instant::now()) || !Arc::ptr_eq(epoch, &s.stream_epoch) {
             return None;
         }
         s.submit(job).ok()?;
     }
     // A slow exchange can finish after the caller times out. Never resubmit
     // it here, even when the job has a shorter link deadline.
-    let v = rx.recv_timeout(Duration::from_secs(9)).ok()?.ok()?;
+    let v = rx
+        .recv_timeout(until.saturating_duration_since(Instant::now()))
+        .ok()?
+        .ok()?;
     Arc::ptr_eq(epoch, &hub.sessions.lock().ok()?.get(host)?.stream_epoch).then_some(v)
 }

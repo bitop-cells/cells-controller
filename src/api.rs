@@ -2,8 +2,10 @@
 //! No endpoint accepts arbitrary argv. Each connection serves a single request.
 mod connections;
 mod internet;
-#[cfg(any(feature = "terminal", feature = "previews"))]
+#[cfg(any(feature = "terminal", feature = "previews", feature = "member"))]
 mod live;
+#[cfg(feature = "member")]
+pub(crate) mod member;
 #[cfg(feature = "previews")]
 pub(crate) mod previews;
 mod project_launch;
@@ -843,6 +845,10 @@ where
             .headers
             .get("idempotency-key")
             .map(|v| v.to_str().unwrap_or(""));
+        #[cfg(feature = "member")]
+        if let Some(route) = member::Route::parse(head.uri.path()) {
+            return route.serve(&hub, &actor, &roster, head.method.as_str(), key, &bytes);
+        }
         #[cfg(feature = "previews")]
         if let Some(route) = previews::Route::parse(head.uri.path()) {
             return route.serve(&hub, &actor, &roster, head.method.as_str(), key, &bytes);
@@ -1063,6 +1069,8 @@ pub(crate) mod tests {
             preview_gate: Default::default(),
             #[cfg(feature = "previews")]
             app_previews: Default::default(),
+            #[cfg(feature = "member")]
+            member_access: Default::default(),
         }
     }
 
