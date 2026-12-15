@@ -248,7 +248,7 @@ impl Writer {
             "INSERT INTO cp_iam_policies (
                 id, name, scope, target_id, enabled, priority, enforcing_ceiling,
                 statements_json, description, created_by, created_at, updated_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $11)
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::text::jsonb, $9, $10, $11, $11)
              ON CONFLICT (id) DO UPDATE SET
                 name = EXCLUDED.name,
                 scope = EXCLUDED.scope,
