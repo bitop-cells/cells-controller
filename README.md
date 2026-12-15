@@ -37,6 +37,27 @@ can submit 32 requests in a rolling second per controller process.
 A request with an uncertain outcome is never resubmitted. Read the
 previous cursor with a fresh request ID before deciding what to do next.
 
+## Member application snapshots in isolation
+
+The `previews` feature includes PostgreSQL and adds the private share,
+revoke, list and open operations in the [preview contract](https://github.com/bitop-cells/cells-docs/blob/main/API.md#experimental-member-app-snapshots).
+The normal `pg` build omits them. Use `../cells-web/check previews`
+with the isolated Firecracker and renderer fixtures. Keep them out of
+the live deployment.
+
+The runner can offer one service on its own isolated Ubuntu Cell to
+its linked member. A member open consumes the offer before any guest
+read. Cancellation can still withhold an in-flight result. Process
+restart, link replacement or a lifecycle or project change on that
+worker invalidates outstanding offers. The ledger retains operation
+metadata only. A successful capture does not prove browser delivery.
+
+The disposable renderer uses a private `app-preview.sock` in the state
+directory, mode 0600 under the same owner. The controller accepts one
+capture at a time. It sends a bounded document, shuts down its write
+half and expects one PNG followed by EOF. The controller needs no
+browser, Docker access or new network port.
+
 ## Opt-in two-worker relay
 
 The cross-worker library is exercised by `python3 -B tests/relay.py` and

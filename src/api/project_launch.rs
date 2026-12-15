@@ -372,6 +372,8 @@ mod tests {
             sites: None,
             writer: None,
             preview_gate: Default::default(),
+            #[cfg(feature = "previews")]
+            app_previews: Default::default(),
         };
         let (obj, spec) = request(json!({}));
         let decide = |a: &Account, admin, spec: &Launch| {

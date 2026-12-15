@@ -1,11 +1,11 @@
 //! Optional agent PTYs. The worker already fences tty by generation. Never
 //! pass the caller's argument vector or a legacy operator session key.
+use super::live::{clock, lease, send};
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::sync::LazyLock;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 // Limit both ledger growth and pressure on the serial control link. Only
 // authenticated roster entries reach this table. One runner cannot consume
@@ -159,45 +159,6 @@ impl Request {
         }
         Some(v)
     }
-}
-
-fn clock() -> Option<u64> {
-    Some(SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs())
-}
-
-fn lease(status: &Value, reference: &str, name: &str, network: &str, now: u64) -> Option<u64> {
-    let (id, generation) = reference.split_once('@')?;
-    let end = status["expires_at"].as_u64()?;
-    (status["id"] == id
-        && status["name"] == name
-        && status["image"] == "ubuntu:24.04"
-        && status["state"] == "running"
-        && status["network"] == network
-        && matches!(network, "none" | "internet" | "project")
-        && status["generation"] == generation.parse::<u64>().ok()?
-        && end > now
-        && end <= now.checked_add(3605)?)
-    .then_some(end)
-}
-
-// Bind the status and terminal jobs to one authenticated worker session.
-// Never let a job migrate onto a replacement link between these two reads.
-fn send(hub: &Hub, host: &str, epoch: &Arc<()>, args: &[&str]) -> Option<Value> {
-    let (tx, rx) = mpsc::sync_channel(1);
-    let (mut job, _) = Job::new(args, false, tx, Instant::now());
-    job.until = Instant::now() + Duration::from_secs(2);
-    {
-        let mut sessions = hub.sessions.lock().ok()?;
-        let s = sessions.get_mut(host)?;
-        if !Arc::ptr_eq(epoch, &s.stream_epoch) {
-            return None;
-        }
-        s.submit(job).ok()?;
-    }
-    // The caller times out before the link's own read deadline. A slow
-    // exchange can still finish on that link, so never resubmit it here.
-    let v = rx.recv_timeout(Duration::from_secs(9)).ok()?.ok()?;
-    Arc::ptr_eq(epoch, &hub.sessions.lock().ok()?.get(host)?.stream_epoch).then_some(v)
 }
 
 fn perform(

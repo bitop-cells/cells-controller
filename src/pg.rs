@@ -1,8 +1,12 @@
 //! PostgreSQL storage for the single-writer service. Connections use
 //! verified server names and the dedicated CNPG CA. No URI in argv or logs.
 pub mod connections;
+#[cfg(any(feature = "terminal", feature = "previews"))]
+mod live;
 #[cfg(test)]
 mod network;
+#[cfg(feature = "previews")]
+pub mod previews;
 pub mod project_network;
 pub mod projects;
 mod sandboxes;
@@ -899,5 +903,7 @@ mod tests {
         project_network::test_project_network(&writer, &mut ledger);
         #[cfg(feature = "terminal")]
         terminal::test_terminal(&writer);
+        #[cfg(feature = "previews")]
+        previews::test_previews(&writer);
     }
 }

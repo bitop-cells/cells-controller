@@ -55,6 +55,8 @@ impl Session {
     }
 }
 struct Job {
+    #[cfg(feature = "previews")]
+    preview: Option<Arc<api::previews::Permit>>,
     advisory: bool,
     read_timeout: Duration,
     args: Vec<String>,
@@ -78,6 +80,8 @@ impl Job {
             (false, _) => (false, 5, LINK_READ.as_secs(), 95),
         };
         let job = Self {
+            #[cfg(feature = "previews")]
+            preview: None,
             advisory,
             read_timeout: Duration::from_secs(read),
             args: args.iter().map(|s| s.to_string()).collect(),
@@ -97,6 +101,8 @@ struct Hub {
     sessions: Mutex<HashMap<String, Session>>,
     #[cfg(feature = "pg")]
     preview_gate: Mutex<()>,
+    #[cfg(feature = "previews")]
+    app_previews: api::previews::Registry,
     state: PathBuf,
     credentials: PathBuf,
     pins: Vec<Vec<u8>>,
@@ -164,6 +170,8 @@ impl Hub {
             sessions: Mutex::new(HashMap::new()),
             #[cfg(feature = "pg")]
             preview_gate: Mutex::new(()),
+            #[cfg(feature = "previews")]
+            app_previews: Default::default(),
             state,
             credentials: dir.into(),
             pins,
@@ -321,6 +329,7 @@ impl Hub {
         eprintln!("connected {alias}: authenticated hybrid TLS 1.3");
         let started = Instant::now();
         let result = (|| {
+            let mut completed: Option<(SyncSender<Reply>, Reply)> = None;
             while started.elapsed() < Duration::from_secs(3600) {
                 let queued = self
                     .sessions
@@ -329,13 +338,26 @@ impl Hub {
                     .get_mut(alias)
                     .unwrap()
                     .prepare_wait(&rx);
+                // Publish idle (or take the next queued job) before waking
+                // the caller. An immediate follow-up after status must not
+                // race the previous exchange's busy flag. No lock is held.
+                if let Some((reply, result)) = completed.take() {
+                    let _ = reply.send(result);
+                }
                 let next = match queued {
                     Some(job) => Ok(job),
                     None => rx.recv_timeout(Duration::from_secs(5)),
                 };
                 match next {
                     Ok(job) => {
-                        if job.expired(Instant::now()) {
+                        #[cfg(not(feature = "previews"))]
+                        let cancelled = false;
+                        #[cfg(feature = "previews")]
+                        let cancelled = job.preview.as_ref().is_some_and(|p| {
+                            job.expired(Instant::now())
+                                || !self.app_previews.dispatch(self, alias, p)
+                        });
+                        if cancelled || job.expired(Instant::now()) {
                             let _ = job
                                 .reply
                                 .send(Err(json!({"error":"host busy; request not sent"})));
@@ -353,7 +375,7 @@ impl Hub {
                         {
                             obj.insert("transport".into(), json!("mTLS/TLS1.3/X25519MLKEM768"));
                         }
-                        let _ = job.reply.send(response);
+                        completed = Some((job.reply, response));
                     }
                     Err(RecvTimeoutError::Timeout) => {
                         // A sender may have won the race with the timer.
@@ -374,6 +396,9 @@ impl Hub {
                     }
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
+            }
+            if let Some((reply, result)) = completed {
+                let _ = reply.send(result);
             }
             Ok(())
         })();

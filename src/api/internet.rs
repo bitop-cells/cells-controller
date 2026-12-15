@@ -340,6 +340,8 @@ mod tests {
             sites: None,
             writer: None,
             preview_gate: Default::default(),
+            #[cfg(feature = "previews")]
+            app_previews: Default::default(),
         };
         let name = "sandbox-0123456789ab";
         let (obj, spec) = request(json!({}));
