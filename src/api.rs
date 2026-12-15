@@ -309,6 +309,70 @@ fn preview(hub: &Hub, actor: &str, account: &Account, key: Option<&str>, body: V
     let Ok(request) = serde_json::from_value::<Preview>(body) else {
         return bad();
     };
+    assess(hub, actor, account, request, |router, spec| {
+        router.preview(spec, hub.sites.as_ref())
+    })
+}
+
+// An explicit architecture is only available to a dedicated compute runner.
+// The ordinary preview contract remains unchanged, including its AMD64 default.
+#[cfg(feature = "templates")]
+fn template_preview(
+    hub: &Hub,
+    actor: &str,
+    account: &Account,
+    key: Option<&str>,
+    bytes: &[u8],
+) -> Answer {
+    use cells_core::preview::{Class, Image};
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Qualified<'a> {
+        arch: &'a str,
+        class: &'a str,
+        image: &'a str,
+        ttl: u32,
+    }
+    if !account.dedicated_runner() {
+        return denied();
+    }
+    if key.is_some() || bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return bad();
+    }
+    // Parse the original object to reject duplicate keys before selecting a site.
+    let Ok(q) = serde_json::from_slice::<Qualified<'_>>(bytes) else {
+        return bad();
+    };
+    if !matches!(q.arch, "amd64" | "arm64") {
+        return bad();
+    }
+    let class = match q.class {
+        "nano" => Class::Nano,
+        "micro" => Class::Micro,
+        _ => return bad(),
+    };
+    let image = match q.image {
+        "ubuntu" => Image::Ubuntu,
+        "busybox" => Image::Busybox,
+        _ => return bad(),
+    };
+    let request = Preview {
+        class,
+        image,
+        ttl: q.ttl,
+    };
+    assess(hub, actor, account, request, |router, spec| {
+        router.preview_arch(spec, hub.sites.as_ref(), q.arch)
+    })
+}
+
+fn assess(
+    hub: &Hub,
+    actor: &str,
+    account: &Account,
+    request: Preview,
+    placement: impl FnOnce(&Router<'_>, &Launch) -> Assessment,
+) -> Answer {
     let Ok(spec) = request.launch() else {
         return bad();
     };
@@ -328,14 +392,16 @@ fn preview(hub: &Hub, actor: &str, account: &Account, key: Option<&str>, body: V
         Ok(cap) if cap.used >= i64::from(cap.quota) => {
             Assessment::blocked(Constraint::QuotaExceeded)
         }
-        Ok(_) => Router {
-            dir: &hub.state,
-            hosts: &hub.hosts,
-            // Inspections are advisory. Never queue a preview for a full lifecycle timeout.
-            send: &|alias, cmd| hub.dispatch(alias, cmd, true),
-            legacy: None,
-        }
-        .preview(&spec, hub.sites.as_ref()),
+        Ok(_) => placement(
+            &Router {
+                dir: &hub.state,
+                hosts: &hub.hosts,
+                // Inspections are advisory. Never queue a preview for a full lifecycle timeout.
+                send: &|alias, cmd| hub.dispatch(alias, cmd, true),
+                legacy: None,
+            },
+            &spec,
+        ),
     };
     reply(200, json!(result))
 }
@@ -880,6 +946,13 @@ where
             .headers
             .get("idempotency-key")
             .map(|v| v.to_str().unwrap_or(""));
+        #[cfg(feature = "templates")]
+        if head.method == "POST"
+            && head.uri.path() == "/v1/placements/preview"
+            && obj.get("arch").is_some()
+        {
+            return template_preview(&hub, &actor, &account, key, &bytes);
+        }
         #[cfg(feature = "policy")]
         if head.uri.path() == policy::PATH {
             return policy::serve(&hub, &actor, &roster, head.method.as_str(), key, &bytes);
@@ -1270,8 +1343,64 @@ pub(crate) mod tests {
         let mut extra = input.clone();
         extra["host"] = json!("bad");
         assert_eq!(call(Role::Runner, None, extra), 400);
+        let mut qualified = input.clone();
+        qualified["arch"] = json!("arm64");
+        // Only the opt-in parser can accept this field.
+        assert_eq!(call(Role::Runner, None, qualified), 400);
         let _held = hub.preview_gate.lock().unwrap();
         assert_eq!(call(Role::Runner, None, input), 503);
+    }
+
+    #[test]
+    #[cfg(feature = "templates")]
+    fn qualified_preview_requires_exact_shape_and_dedicated_runner() {
+        let hub = isolated_hub();
+        let mut service = Account {
+            role: Role::Runner,
+            kind: "service".into(),
+            quota: 1,
+            compute_owner: None,
+            compute_network: None,
+            grant: None,
+        };
+        let check = |who: &Account, key: Option<&str>, body: &str| {
+            template_preview(&hub, "compute-one", who, key, body.as_bytes())
+                .status()
+                .as_u16()
+        };
+        let normal = r#"{"class":"nano","image":"ubuntu","ttl":300,"arch":"arm64"}"#;
+        let _busy = hub.preview_gate.lock().unwrap();
+        for arch in ["amd64", "arm64"] {
+            assert_eq!(check(&service, None, &normal.replace("arm64", arch)), 503);
+        }
+        for wrong in [
+            normal.replace("arm64", "any"),
+            normal.replace("nano", "small"),
+            normal.replace("ubuntu", "custom"),
+            normal.replace("300", "14"),
+            normal.replace("300", "300.0"),
+            normal.replace("300", "300,\"host\":\"worker\""),
+            normal.replace("300", "300,\"network\":\"none\""),
+            normal.replace("300", "300,\"arch\":\"amd64\""),
+            normal.replace("\"arm64\"", "null"),
+            r#"["arm64","nano","ubuntu",300]"#.into(),
+        ] {
+            assert_eq!(check(&service, None, &wrong), 400);
+        }
+        assert_eq!(check(&service, Some("unexpected"), normal), 400);
+        service.quota = 0;
+        assert_eq!(check(&service, None, normal), 403);
+        service.quota = 1;
+        for role in [
+            Role::Manager,
+            Role::Operator,
+            Role::Viewer,
+            Role::Member,
+            Role::Submitter,
+        ] {
+            service.role = role;
+            assert_eq!(check(&service, None, normal), 403);
+        }
     }
 
     #[test]

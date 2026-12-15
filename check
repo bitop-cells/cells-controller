@@ -19,6 +19,7 @@ cargo test --locked --quiet --features insights --bin cells-controller
 cargo test --locked --quiet --features member --bin cells-controller
 cargo test --locked --quiet --features lifecycle --bin cells-controller
 cargo test --locked --quiet --features policy --bin cells-controller
+cargo test --locked --quiet --features templates --bin cells-controller
 python3 -B tests/test_roster.py
 python3 -B tests/test_bootstrap.py
 python3 -B tests/relay.py

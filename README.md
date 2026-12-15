@@ -262,6 +262,20 @@ after an empty listing. A confirmed stale generation or unsent request
 records `delete-refused` and leaves the allocation intact. Only independent
 cleanup can then release that allocation.
 
+### Preview the architecture of a launch template
+
+The optional `templates` build accepts `arch` on `POST /v1/placements/preview`
+from a dedicated service runner. Use `arm64` or `amd64` with `nano` or
+`micro` and `ubuntu` or `busybox`. The controller checks quota and
+inspects private sites of that architecture only. An ordinary preview
+still selects AMD64. Standard builds reject the extra field.
+
+The catalog stays with the launcher. The controller sees ordinary,
+explicit launch settings and enforces its own admission policy. A preview
+neither reserves capacity nor guarantees the same worker at launch.
+Use the [disposable stack](https://github.com/bitop-cells/cells-web#verify-reusable-launch-templates)
+to test this feature.
+
 ## Compute groups
 
 Deploy the additive ledger schema and controller before enabling the new

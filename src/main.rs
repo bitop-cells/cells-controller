@@ -261,7 +261,8 @@ impl Hub {
         submitted?;
         let mut result = rx.recv_timeout(timeout).map_err(|_| missing(alias))??;
         if let Some(obj) = result.as_object_mut() {
-            if args.first() == Some(&"delete") && obj.get("host").is_some_and(|host| host != alias)
+            if matches!(args.first(), Some(&"delete" | &"inspect"))
+                && obj.get("host").is_some_and(|host| host != alias)
             {
                 return Err(missing(alias));
             }
@@ -629,7 +630,7 @@ mod tests {
 
     #[cfg(feature = "pg")]
     #[test]
-    fn dispatch_does_not_relabel_a_wrong_host_delete() {
+    fn dispatch_does_not_relabel_a_wrong_host_delete_or_inspection() {
         let hub = api::tests::isolated_hub();
         let (tx, rx) = mpsc::sync_channel(1);
         hub.sessions.lock().unwrap().insert(
@@ -649,11 +650,14 @@ mod tests {
             s.spawn(move || {
                 let job=rx.recv_timeout(Duration::from_secs(2)).unwrap();
                 job.reply.send(Ok(json!({"host":"worker-b","id":id,"state":"deleted","unit_removed":true,"disk_removed":true}))).unwrap();
+                let job = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                job.reply.send(Ok(json!({"host":"worker-b","accepting":true}))).unwrap();
             });
             assert_eq!(
                 hub.send("worker-a", &["delete", id]),
                 Err(missing("worker-a"))
             );
+            assert_eq!(hub.send("worker-a", &["inspect"]), Err(missing("worker-a")));
         });
     }
 

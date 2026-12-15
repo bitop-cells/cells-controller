@@ -18,9 +18,9 @@ pub struct Router<'a> {
     pub send: &'a Transport<'a>,
     pub legacy: Option<&'a Transport<'a>>,
 }
-fn target(v: &Value) -> std::result::Result<Host, Constraint> {
+fn target(v: &Value, project: bool) -> std::result::Result<Host, Constraint> {
     let missing = Constraint::InventoryUnavailable;
-    if !v["error"].is_null() {
+    if !v["error"].is_null() || (project && v["project_host"] != v["host"]) {
         return Err(missing);
     }
     let supports = v["supports"].as_array().ok_or(missing)?;
@@ -41,8 +41,7 @@ fn target(v: &Value) -> std::result::Result<Host, Constraint> {
 fn targets(views: &[Value], project: bool) -> Vec<Host> {
     views
         .iter()
-        .filter(|v| !project || (v["project_host"].is_string() && v["project_host"] == v["host"]))
-        .filter_map(|v| target(v).ok())
+        .filter_map(|v| target(v, project).ok())
         .collect()
 }
 fn inventory(c: &mut Controller, host: &str, response: Value) -> Result<Vec<Value>> {
@@ -107,31 +106,61 @@ impl Router<'_> {
         self.fanout(hosts, &["inspect"])
             .into_iter()
             .map(|(alias, answer)| {
-                answer
-                    .unwrap_or_else(|e| json!({"host":alias,"accepting":false,"error":e["error"]}))
+                // Placement can only choose the host that was actually queried.
+                // This also covers adapters without Hub's authenticated stamping.
+                match answer {
+                    Ok(v) if v["host"] == alias => v,
+                    Ok(_) => json!({"host":alias,"accepting":false,"error":"invalid host report"}),
+                    Err(e) => json!({"host":alias,"accepting":false,"error":e["error"]}),
+                }
             })
             .collect()
     }
     /// Never run list (which reconciles assignments), reserve a name, or disclose
     /// worker-supplied text. A missing report cannot establish a capacity denial.
     pub fn preview(&self, spec: &Launch, sites: Option<&crate::sites::Sites>) -> Assessment {
-        let Ok((_, private)) = crate::sites::select(
-            &["create", "preview", "--trust", "private"],
-            self.hosts,
-            None,
-            sites,
-        ) else {
+        self.preview_private(spec, sites, "amd64")
+    }
+
+    /// Inspect only private hosts of the requested architecture, with no fallback.
+    #[cfg(feature = "templates")]
+    pub fn preview_arch(
+        &self,
+        spec: &Launch,
+        sites: Option<&crate::sites::Sites>,
+        arch: &str,
+    ) -> Assessment {
+        if !matches!(arch, "amd64" | "arm64") {
+            return Assessment::blocked(Constraint::NoPrivateSite);
+        }
+        self.preview_private(spec, sites, arch)
+    }
+
+    fn preview_private(
+        &self,
+        spec: &Launch,
+        sites: Option<&crate::sites::Sites>,
+        arch: &str,
+    ) -> Assessment {
+        let args = [
+            "create",
+            "preview",
+            "--trust",
+            "private",
+            "--arch",
+            arch,
+            "--network",
+            spec.network.as_str(),
+        ];
+        let Ok((_, private)) = crate::sites::select(&args, self.hosts, None, sites) else {
             return Assessment::blocked(Constraint::NoPrivateSite);
         };
         let views = self.inspect(&private);
         let mut reasons = std::collections::BTreeSet::new();
         let mut candidates = Vec::new();
-        for (alias, v) in private.iter().zip(views) {
-            match target(&v) {
-                Ok(h) if &h.id == alias => candidates.push(h),
-                Ok(_) => {
-                    reasons.insert(Constraint::InventoryUnavailable);
-                }
+        for v in views {
+            match target(&v, spec.network == "project") {
+                Ok(h) => candidates.push(h),
                 Err(reason) => {
                     reasons.insert(reason);
                 }
@@ -426,12 +455,15 @@ mod preview_tests {
     use super::*;
     use crate::sites::Sites;
 
+    fn site(arch: &str, trust: &str) -> Value {
+        json!({"zone":"a","region":"west","pool":"test","arch":arch,"trust":trust})
+    }
+
     fn check(memory: u32, offline: bool, trust: &str) -> Assessment {
         let hosts = ["first".to_string(), "other".to_string()];
-        let site = |trust: &str| json!({"zone":"a","region":"west","pool":"test","arch":"amd64","trust":trust});
+        let other = if offline { "private" } else { "public" };
         let sites = Sites::parse(
-            &json!({"first":site(trust),"other":site(if offline {"private"} else {"public"})})
-                .to_string(),
+            &json!({"first":site("amd64", trust),"other":site("amd64", other)}).to_string(),
             &hosts,
         )
         .unwrap();
@@ -459,15 +491,140 @@ mod preview_tests {
         router.preview(&spec, Some(&sites))
     }
 
+    fn mixed_sites(arm_trust: &str) -> ([String; 4], Sites) {
+        let hosts = ["arm", "amd", "guest", "other"].map(String::from);
+        let sites = Sites::parse(
+            &json!({
+                "arm": site("arm64", arm_trust),
+                "amd": site("amd64", "private"),
+                "guest": site("arm64", "public"),
+                "other": site("riscv64", "private"),
+            })
+            .to_string(),
+            &hosts,
+        )
+        .unwrap();
+        (hosts, sites)
+    }
+
+    #[test]
+    fn mixed_fleet_preview_defaults_to_private_amd64() {
+        let (hosts, sites) = mixed_sites("private");
+        let calls = std::sync::Mutex::new(Vec::new());
+        let send = |host: &str, cmd: &[&str]| {
+            let call = format!("{host} {}", cmd.join(" "));
+            calls.lock().unwrap().push(call);
+            Ok(
+                json!({"host":host,"accepting":host != "amd","supports":["microvm"],
+                "available":cells_core::compute::POOL}),
+            )
+        };
+        let router = Router {
+            hosts: &hosts,
+            dir: Path::new("/unused"),
+            send: &send,
+            legacy: None,
+        };
+        let spec = Launch::parse("preview", &[]).unwrap();
+        let default = router.preview(&spec, Some(&sites));
+        assert_eq!(default, Assessment::blocked(Constraint::NotAccepting));
+        let take_calls = || std::mem::take(&mut *calls.lock().unwrap());
+        assert_eq!(take_calls(), ["amd inspect"]);
+        #[cfg(feature = "templates")]
+        {
+            assert_eq!(router.preview_arch(&spec, Some(&sites), "amd64"), default);
+            assert_eq!(take_calls(), ["amd inspect"]);
+            assert_eq!(
+                router.preview_arch(&spec, Some(&sites), "arm64").decision,
+                Decision::Fits
+            );
+            assert_eq!(take_calls(), ["arm inspect"]);
+        }
+    }
+
+    #[cfg(feature = "templates")]
+    #[test]
+    fn qualified_preview_never_falls_back_on_missing_sites_or_inventory() {
+        let (hosts, sites) = mixed_sites("private");
+        let (_, public_arm) = mixed_sites("public");
+        let calls = std::sync::Mutex::new(Vec::new());
+        let send = |host: &str, cmd: &[&str]| {
+            let call = format!("{host} {}", cmd.join(" "));
+            calls.lock().unwrap().push(call);
+            Err(error("sensitive worker detail"))
+        };
+        let router = Router {
+            hosts: &hosts,
+            dir: Path::new("/unused"),
+            send: &send,
+            legacy: None,
+        };
+        let spec = Launch::parse("preview", &[]).unwrap();
+        let blocked = Assessment::blocked(Constraint::NoPrivateSite);
+        for arch in ["", "ARM64", "amd64 ", "riscv64"] {
+            assert_eq!(router.preview_arch(&spec, Some(&sites), arch), blocked);
+        }
+        let arm = |spec: &Launch, sites: Option<&Sites>| router.preview_arch(spec, sites, "arm64");
+        assert_eq!(arm(&spec, None), blocked);
+        assert_eq!(arm(&spec, Some(&public_arm)), blocked);
+        let networked = Launch::parse("preview", &["--network", "private"]).unwrap();
+        assert_eq!(arm(&networked, Some(&sites)), blocked);
+        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(arm(&spec, Some(&sites)), Assessment::unknown());
+        assert_eq!(*calls.lock().unwrap(), ["arm inspect"]);
+    }
+
     #[test]
     fn invalid_worker_fields_are_never_a_capacity_denial() {
         let mut row = json!({"host":"worker","supports":["microvm"],"available":cells_core::compute::POOL,"accepting":true});
         for k in ["supports", "host", "available", "accepting"] {
             let field = row[k].take();
-            assert_eq!(target(&row).unwrap_err(), Constraint::InventoryUnavailable);
+            assert_eq!(
+                target(&row, false).unwrap_err(),
+                Constraint::InventoryUnavailable
+            );
             row[k] = field;
         }
     }
+    #[test]
+    fn a_report_cannot_redirect_launch_to_an_unselected_site() {
+        let hosts = ["selected".to_string()];
+        let dir = tempfile::tempdir().unwrap();
+        let send = |alias: &str, cmd: &[&str]| {
+            assert_eq!(alias, "selected");
+            assert_eq!(cmd, ["inspect"]);
+            Ok(
+                json!({"host":"other","accepting":true,"available":cells_core::compute::POOL,
+                      "supports":["microvm"]}),
+            )
+        };
+        let router = Router {
+            hosts: &hosts,
+            dir: dir.path(),
+            send: &send,
+            legacy: None,
+        };
+        let sites = Sites::parse(
+            &json!({"selected":site("amd64","private")}).to_string(),
+            &hosts,
+        )
+        .unwrap();
+        let spec = Launch::parse("preview", &["--class", "nano"]).unwrap();
+        assert_eq!(router.preview(&spec, Some(&sites)), Assessment::unknown());
+        let denied = router
+            .execute(&["run", "safe", "--class", "nano"], None)
+            .unwrap_err();
+        assert_eq!(denied["error"], "no_eligible_hosts");
+        assert_eq!(denied["hosts"][0]["host"], "selected");
+        assert_eq!(
+            Controller::open(dir.path())
+                .unwrap()
+                .assigned("safe")
+                .unwrap(),
+            None
+        );
+    }
+
     #[test]
     fn private_sites_and_overhead_are_mandatory() {
         assert_eq!(

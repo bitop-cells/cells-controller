@@ -66,8 +66,8 @@ pub fn select<'a>(
     }
     // Unqualified workloads must not land on a lower-trust site.
     query.entry("trust").or_insert("private");
-    // Existing projects and preview carry no architecture. Their archives
-    // can include x86-64 executables, even when the caller pins a host.
+    // Default unqualified workloads and previews to amd64 even with a host pin.
+    // Existing project archives may contain x86-64 executables.
     query.entry("arch").or_insert("amd64");
     if query["arch"] == "arm64"
         && flags
