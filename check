@@ -17,6 +17,7 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --quiet --all-features
 cargo test --locked --quiet --features member --bin cells-controller
 python3 -B tests/test_roster.py
+python3 -B tests/test_bootstrap.py
 python3 -B tests/relay.py
 # Prefer PATH. Resolve an already installed server without downloading anything.
 if ! command -v initdb >/dev/null; then

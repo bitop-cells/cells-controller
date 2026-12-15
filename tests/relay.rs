@@ -9,7 +9,7 @@ use std::sync::{Arc, mpsc};
 use std::{
     io::{self, ErrorKind, Read, Write},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use support::*;
 fn worker(name: &str, ticket: Ticket, pending: &mut Pending) -> io::Result<Client> {
@@ -126,7 +126,13 @@ fn encrypted_project_relay() {
         if end == "expiry" {
             current.expires_at = now() + 5;
         }
+        let installed_after = Instant::now();
         let grant = Grant::install(current.clone(), |candidate| candidate == &current).unwrap();
+        // Production closes on the first of two clocks. Bracket installation
+        // to obtain a lower bound on its private monotonic deadline, even
+        // when the wall clock slews during the five-second expiry case.
+        let expires = UNIX_EPOCH + Duration::from_secs(current.expires_at);
+        let minimum = expires.duration_since(SystemTime::now()).unwrap();
         let mut stream = grant.reserve((&a, source), (&b, dest), 5432).unwrap();
         assert!(worker("alpha", first, &mut stream).is_err());
         let [ka, kb] = *stream.tickets();
@@ -190,7 +196,8 @@ fn encrypted_project_relay() {
             ErrorKind::PermissionDenied
         );
         if end == "expiry" {
-            assert!(now() >= current.expires_at);
+            assert!(SystemTime::now() >= expires || installed_after.elapsed() >= minimum);
+            assert!(!grant.active());
         } else {
             assert!(start.elapsed() < Duration::from_secs(1));
         }

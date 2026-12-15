@@ -1,5 +1,15 @@
 # cells-controller
 
+Start with [Install Bitop Cells](https://docs.cells.bitop.dev/docs/operators/installation)
+and [Register a worker](https://docs.cells.bitop.dev/docs/operators/hosts).
+Build with `--features pg`. Use `deploy/bootstrap.py` once for a new
+authority and `deploy/schedule.py --local` to prepare a private controller
+directory and separate client bundles offline. Install only `_controller/`
+on the controller. The other folders hold client material. Keep the CA
+key offline. The Linux service in `deploy/self-host/` expects a dedicated
+`cells-control` user, private bind addresses and a persistent state directory.
+The existing cluster publication option is separate.
+
 ## Cluster controller
 
 Build and test with `cargo build --locked --features pg --release` and

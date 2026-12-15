@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Create bounded automatic leaf schedules. Only the API client keys stay on
-the signing workstation. No issuer or peer private keys enter Kubernetes.
+"""Create bounded automatic leaf schedules. The opt-in offline export writes
+one private controller directory. No issuer or peer keys enter that directory.
 """
 import argparse
 import base64
 import datetime as dt
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -48,7 +49,10 @@ def main():
     p.add_argument("issuer", type=Path)
     p.add_argument("out", type=Path)
     p.add_argument("--accounts", type=Path, required=True)
-    p.add_argument("--publish-secret")
+    delivery = p.add_mutually_exclusive_group()
+    delivery.add_argument("--publish-secret")
+    delivery.add_argument("--local", action="store_true",
+                          help="write controller credentials under OUT/_controller, never publish")
     a = p.parse_args()
     now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
     ca, peers, _ = load(a.current, now)
@@ -119,7 +123,21 @@ def main():
                     ("rotation.json",encode({"cert":schedule[name],"server":pins}))]:
             (folder/f).write_bytes(b)
     data["rotation.json"] = encode(schedule)
-    if a.publish_secret:
+    if a.local:
+        # '_' cannot start a host or API alias. Keep issuer and client keys
+        # out of this folder; never distribute OUT as a single bundle.
+        controller = a.out / "_controller"
+        controller.mkdir(mode=0o700)
+        for filename, contents in data.items():
+            with (controller / filename).open("xb") as file:
+                file.write(contents)
+        for name in peers:
+            if name != "operator" and not name.startswith("api-"):
+                digest = hashlib.sha256()
+                for filename in ("ca.der", "cert.der", "server.der", "rotation.json"):
+                    digest.update((a.out / name / filename).read_bytes())
+                print("worker bundle", name, digest.hexdigest())
+    elif a.publish_secret:
         require(re.fullmatch("cells-control-identity-v[0-9]+",a.publish_secret), "invalid secret name")
         secret = {"apiVersion":"v1","kind":"Secret","metadata":{"namespace":"bitop-cells","name":a.publish_secret},
                   "immutable":True,"data":{k:base64.b64encode(v).decode() for k,v in data.items()}}

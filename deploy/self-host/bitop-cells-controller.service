@@ -1,0 +1,29 @@
+[Unit]
+Description=Bitop Cells private controller
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=cells-control
+Group=cells-control
+StateDirectory=bitop-cells-controller
+StateDirectoryMode=0700
+Environment=CREDENTIALS_DIRECTORY=/etc/bitop-cells/identity
+Environment=CELLS_PG_DIR=/etc/bitop-cells/database
+Environment=CELLS_SITES=/etc/bitop-cells/sites.json
+EnvironmentFile=/etc/bitop-cells/controller.env
+ExecStart=/usr/local/libexec/cells-controller
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_UNIX
+Restart=on-failure
+RestartSec=8
+UMask=0077
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target
