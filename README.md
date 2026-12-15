@@ -310,6 +310,64 @@ matching installation ID cannot prove a restored backup is current.
 See [the signed tests](https://github.com/bitop-cells/cells-web#verify-shared-team-budgets)
 for the two-runner race and snapshot launch checks.
 
+### Approve a recurring check in the disposable lab
+
+Build with `--features schedules`. Use a private API and a fresh
+PostgreSQL ledger. Start once without `schedule.json` to initialize
+the installation. Read `SELECT ledger_id FROM schedule_ledger`. Keep
+the ledger and all credentials separate from a live installation.
+
+Use one dedicated service runner linked to a member through
+`compute_owner`, with no task grant or network approval. Launch
+Ubuntu 24.04 on the private ARM64 worker with `network: "isolated"`.
+Keep the Cell running. Save its ID, generation and original Unix expiry
+from `sandbox_status`. Select one short, trusted check and review it
+with the runner. The command runs in the guest as ordinary guest work.
+Keep credentials and confidential data out of the command and its
+output. It must fit in 1,024 UTF-8 bytes.
+
+Stop the test controller. Create `schedule.json` in the private state
+directory as a regular file owned by the controller with mode `0600`.
+Replace the sample values below, including the two IDs and the expiry.
+Generate a new schedule ID with `openssl rand -hex 16`.
+
+```json
+{
+  "version": 1,
+  "ledger_id": "a123456789abcdef0123456789abcdef",
+  "approval": {
+    "schedule_id": "d2314bb155be425d91821de7b3592639",
+    "runner": "dev-agent",
+    "owner": "alice",
+    "host": "lab-arm",
+    "cell_id": "c-11111111111111111111111111111111",
+    "generation": 1,
+    "expires_at": 1800000000,
+    "workload": "build-ready",
+    "command": "test -s /work/build.ok",
+    "interval_seconds": 20,
+    "count": 3
+  }
+}
+```
+
+Restart with the same ledger. Give the approved runner the schedule ID
+and the exact reviewed command through a trusted channel. The launcher
+shows a digest. Compare it with the result of
+`printf %s 'test -s /work/build.ok' | shasum -a 256` for this example.
+The runner explicitly starts the series. Choose 2–8 checks spaced
+10–3,600 seconds apart. Leave at least ten seconds between the last due
+time and lease expiry. No new allocation or lease extension occurs.
+
+On restart, a spent check without a confirmed result stays unconfirmed
+and stops later checks. Read the schedule before changing enrollment.
+Cancel active work through the runner first. To withdraw the approval,
+restart once with the same version and ledger ID and `"approval": null`.
+Verify `SELECT count(*) FROM runner_schedules WHERE retired_at IS NULL`
+returns zero before removing the file or using a standard build.
+Retired IDs remain spent. Preserve this ledger for investigation.
+Never point a second writer or an older controller at it.
+
 ### Enroll a runner in the disposable event lab
 
 Build with `--features events` and use the private API with a fresh

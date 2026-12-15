@@ -7,12 +7,7 @@ mod connections;
 mod events;
 #[cfg(feature = "handoff")]
 pub(crate) mod handoff;
-#[cfg(any(
-    feature = "budgets",
-    feature = "project-reader",
-    feature = "handoff",
-    feature = "events"
-))]
+#[cfg(feature = "pinned-roster")]
 mod identities;
 #[cfg(feature = "insights")]
 mod insights;
@@ -24,6 +19,7 @@ pub(crate) mod lifecycle;
     feature = "previews",
     feature = "member",
     feature = "handoff",
+    feature = "schedules",
     feature = "secrets",
     feature = "snapshots",
     feature = "volumes",
@@ -44,9 +40,12 @@ mod readers;
     feature = "volumes",
     feature = "snapshots",
     feature = "secrets",
+    feature = "schedules",
     feature = "handoff"
 ))]
 mod reserved;
+#[cfg(feature = "schedules")]
+pub(crate) mod schedules;
 #[cfg(any(feature = "project-reader", feature = "handoff"))]
 mod scoped;
 #[cfg(feature = "secrets")]
@@ -193,27 +192,12 @@ struct Accounts {
     roster: Arc<Roster>,
     #[cfg(feature = "project-reader")]
     readers: BTreeMap<String, pg::readers::Binding>,
-    #[cfg(any(
-        feature = "budgets",
-        feature = "project-reader",
-        feature = "handoff",
-        feature = "events"
-    ))]
+    #[cfg(feature = "pinned-roster")]
     initial: BTreeMap<String, Vec<u8>>,
-    #[cfg(any(
-        feature = "budgets",
-        feature = "project-reader",
-        feature = "handoff",
-        feature = "events"
-    ))]
+    #[cfg(feature = "pinned-roster")]
     rotation: Option<Vec<u8>>,
 }
-#[cfg(any(
-    feature = "budgets",
-    feature = "project-reader",
-    feature = "handoff",
-    feature = "events"
-))]
+#[cfg(feature = "pinned-roster")]
 fn calendar(dir: &Path) -> io::Result<Option<Vec<u8>>> {
     match fs::read(dir.join("rotation.json")) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -224,43 +208,23 @@ fn calendar(dir: &Path) -> io::Result<Option<Vec<u8>>> {
 fn roster(hub: &Hub) -> io::Result<Accounts> {
     let dir = &hub.credentials;
     let bytes = fs::read(dir.join("accounts.json"))?;
-    #[cfg(any(
-        feature = "budgets",
-        feature = "project-reader",
-        feature = "handoff",
-        feature = "events"
-    ))]
+    #[cfg(feature = "pinned-roster")]
     let mut map = identities::decode(&bytes)?;
-    #[cfg(not(any(
-        feature = "budgets",
-        feature = "project-reader",
-        feature = "handoff",
-        feature = "events"
-    )))]
+    #[cfg(not(feature = "pinned-roster"))]
     let mut map: Roster = serde_json::from_slice(&bytes)?;
     if map.len() > 32 {
         return Err(fail("too many accounts"));
     }
     let mut seen = hub.pins.clone();
     seen.push(hub.operator.clone());
-    #[cfg(any(
-        feature = "budgets",
-        feature = "project-reader",
-        feature = "handoff",
-        feature = "events"
-    ))]
+    #[cfg(feature = "pinned-roster")]
     let mut initial = hub
         .hosts
         .iter()
         .cloned()
         .zip(hub.pins.clone())
         .collect::<BTreeMap<_, _>>();
-    #[cfg(any(
-        feature = "budgets",
-        feature = "project-reader",
-        feature = "handoff",
-        feature = "events"
-    ))]
+    #[cfg(feature = "pinned-roster")]
     if initial
         .insert("operator".into(), hub.operator.clone())
         .is_some()
@@ -275,30 +239,15 @@ fn roster(hub: &Hub) -> io::Result<Accounts> {
         if seen.contains(&pin) {
             return Err(fail("duplicate role pin"));
         }
-        #[cfg(any(
-            feature = "budgets",
-            feature = "project-reader",
-            feature = "handoff",
-            feature = "events"
-        ))]
+        #[cfg(feature = "pinned-roster")]
         if initial.insert(format!("api-{name}"), pin.clone()).is_some() {
             return Err(fail("ambiguous credential name"));
         }
         seen.push(pin);
     }
-    #[cfg(any(
-        feature = "budgets",
-        feature = "project-reader",
-        feature = "handoff",
-        feature = "events"
-    ))]
+    #[cfg(feature = "pinned-roster")]
     let rotation = calendar(dir)?;
-    #[cfg(any(
-        feature = "budgets",
-        feature = "project-reader",
-        feature = "handoff",
-        feature = "events"
-    ))]
+    #[cfg(feature = "pinned-roster")]
     identities::validate_calendar(rotation.as_deref().unwrap_or(b"{}"), &initial)?;
     tasks::configure(&mut map)?;
     validate_compute_owners(&map)?;
@@ -332,19 +281,9 @@ fn roster(hub: &Hub) -> io::Result<Accounts> {
         #[cfg(feature = "handoff")]
         handoff,
         roster: Arc::new(map),
-        #[cfg(any(
-            feature = "budgets",
-            feature = "project-reader",
-            feature = "handoff",
-            feature = "events"
-        ))]
+        #[cfg(feature = "pinned-roster")]
         initial,
-        #[cfg(any(
-            feature = "budgets",
-            feature = "project-reader",
-            feature = "handoff",
-            feature = "events"
-        ))]
+        #[cfg(feature = "pinned-roster")]
         rotation,
     })
 }
@@ -352,12 +291,7 @@ fn authenticate(hub: &Hub, accounts: &Accounts, cert: &[u8]) -> io::Result<Strin
     let pins = link::PinSet::load(&hub.credentials)?;
     // Scheduled activation still uses the current time. Replacing an
     // identity or its calendar requires revalidating the account roster.
-    #[cfg(any(
-        feature = "budgets",
-        feature = "project-reader",
-        feature = "handoff",
-        feature = "events"
-    ))]
+    #[cfg(feature = "pinned-roster")]
     if calendar(&hub.credentials)? != accounts.rotation {
         return Err(fail("credential calendar changed"));
     }
@@ -368,12 +302,7 @@ fn authenticate(hub: &Hub, accounts: &Accounts, cert: &[u8]) -> io::Result<Strin
             format!("api-{name}")
         };
         let der = fs::read(hub.credentials.join(format!("{key}.der")))?;
-        #[cfg(any(
-            feature = "budgets",
-            feature = "project-reader",
-            feature = "handoff",
-            feature = "events"
-        ))]
+        #[cfg(feature = "pinned-roster")]
         if accounts.initial.get(&key) != Some(&der) {
             return Err(fail("credential pin changed"));
         }
@@ -1128,6 +1057,10 @@ where
             .headers
             .get("idempotency-key")
             .map(|v| v.to_str().unwrap_or(""));
+        #[cfg(feature = "schedules")]
+        if schedules::route(head.uri.path()) {
+            return schedules::serve(&hub, &actor, &roster, &head, &bytes, key);
+        }
         #[cfg(feature = "events")]
         if head.uri.path().starts_with(events::PREFIX) {
             return events::serve(&hub, &actor, &roster, &head, &bytes);
@@ -1261,6 +1194,8 @@ pub(super) fn start(listener: TcpListener, hub: Arc<Hub>) -> io::Result<()> {
     }
     #[cfg(feature = "events")]
     events::configure(&hub, &identities)?;
+    #[cfg(feature = "schedules")]
+    schedules::configure(&hub, &identities)?;
     let maintenance = Arc::downgrade(&hub);
     thread::spawn(move || {
         while let Some(hub) = maintenance.upgrade() {
@@ -1278,6 +1213,8 @@ pub(super) fn start(listener: TcpListener, hub: Arc<Hub>) -> io::Result<()> {
         .max_blocking_threads(20)
         .enable_all()
         .build()?;
+    #[cfg(feature = "schedules")]
+    schedules::run(&hub)?;
     thread::spawn(move || {
         runtime.block_on(async move {
             let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
@@ -1430,6 +1367,8 @@ pub(crate) mod tests {
             snapshot: None,
             #[cfg(feature = "secrets")]
             secret: None,
+            #[cfg(feature = "schedules")]
+            schedule: Default::default(),
             #[cfg(feature = "volumes")]
             volume: None,
         }

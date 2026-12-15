@@ -10,6 +10,7 @@ pub(super) fn clock() -> Option<u64> {
     feature = "terminal",
     feature = "member",
     feature = "previews",
+    feature = "schedules",
     feature = "handoff"
 ))]
 pub(super) fn lease(

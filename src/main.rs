@@ -85,6 +85,8 @@ impl Session {
     }
 }
 struct Job {
+    #[cfg(feature = "schedules")]
+    schedule: Option<Box<api::schedules::Dispatch>>,
     #[cfg(feature = "handoff")]
     handoff: Option<Box<api::handoff::Dispatch>>,
     #[cfg(feature = "secrets")]
@@ -118,6 +120,8 @@ impl Job {
             (false, _) => (false, 5, LINK_READ.as_secs(), 95),
         };
         let job = Self {
+            #[cfg(feature = "schedules")]
+            schedule: None,
             #[cfg(feature = "handoff")]
             handoff: None,
             #[cfg(feature = "secrets")]
@@ -155,6 +159,8 @@ impl Job {
 }
 
 struct Hub {
+    #[cfg(feature = "schedules")]
+    schedule: std::sync::OnceLock<api::schedules::Authority>,
     #[cfg(feature = "secrets")]
     secret: Option<api::secrets::Authority>,
     #[cfg(feature = "snapshots")]
@@ -231,6 +237,11 @@ impl Hub {
         let api = env::var_os("CELLS_API").is_some();
         for (name, enabled, message) in [
             (
+                "schedule.json",
+                cfg!(feature = "schedules"),
+                "recurring checks require a schedules build with the private API",
+            ),
+            (
                 "runner-events.json",
                 cfg!(feature = "events"),
                 "runner events require an events build with the private API",
@@ -306,6 +317,8 @@ impl Hub {
             snapshot: api::snapshots::load(&state)?,
             #[cfg(feature = "secrets")]
             secret: api::secrets::load(&state)?,
+            #[cfg(feature = "schedules")]
+            schedule: Default::default(),
             #[cfg(feature = "volumes")]
             volume: api::volumes::load(&state)?,
             state,
@@ -551,6 +564,12 @@ impl Hub {
                             let _ = job.reply.send(Err(failure));
                             continue;
                         }
+                        #[cfg(feature = "schedules")]
+                        if let Some(check) = &job.schedule {
+                            let response = check.execute(self, alias, &job, &mut exchange)?;
+                            completed = Some((job.reply, response));
+                            continue;
+                        }
                         #[cfg(feature = "lifecycle")]
                         if let Some(action) = &job.lifecycle {
                             let response = action.execute(self, alias, &job, &mut exchange)?;
@@ -731,6 +750,15 @@ mod tests {
         fs::write(dir.path().join("runner-events.json"), b"{}").unwrap();
         let error = Hub::load(dir.path(), dir.path().to_owned()).err().unwrap();
         assert!(error.to_string().contains("runner events require"));
+    }
+
+    #[cfg(not(feature = "schedules"))]
+    #[test]
+    fn schedule_policy_requires_an_explicit_build() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("schedule.json"), b"{}").unwrap();
+        let error = Hub::load(dir.path(), dir.path().to_owned()).err().unwrap();
+        assert!(error.to_string().contains("recurring checks require"));
     }
 
     #[cfg(not(feature = "handoff"))]

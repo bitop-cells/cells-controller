@@ -6,11 +6,13 @@ publish = false
 repository = "https://github.com/bitop-cells/cells-controller"
 
 [features]
-events = ["pg", "cells-core/events"]
-handoff = ["pg","cells-core/handoff"]
-project-reader = ["pg", "cells-core/project-reader"]
+pinned-roster = ["pg"]
+schedules = ["pinned-roster", "cells-core/schedules"]
+events = ["pinned-roster", "cells-core/events"]
+handoff = ["pinned-roster","cells-core/handoff"]
+project-reader = ["pinned-roster", "cells-core/project-reader"]
 secrets = ["pg", "cells-core/secrets"]
-budgets = ["pg"]
+budgets = ["pinned-roster"]
 snapshots = ["pg", "cells-core/snapshots"]
 volumes = ["pg", "cells-core/volumes"]
 templates = ["pg"]

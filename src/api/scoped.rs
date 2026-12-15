@@ -1,16 +1,6 @@
 //! Scoped credentials never resolve to ordinary API accounts.
+pub(super) use super::identities::digest;
 use super::*;
-use sha2::{Digest, Sha256};
-
-pub(super) fn digest(der: &[u8]) -> String {
-    use std::fmt::Write;
-    Sha256::digest(der)
-        .iter()
-        .fold(String::with_capacity(64), |mut out, byte| {
-            write!(out, "{byte:02x}").expect("writing to String");
-            out
-        })
-}
 
 #[derive(Clone)]
 pub(super) enum Peer {

@@ -14,6 +14,7 @@ pub mod lifecycle;
     feature = "previews",
     feature = "member",
     feature = "handoff",
+    feature = "schedules",
     feature = "secrets",
     feature = "snapshots",
     feature = "volumes",
@@ -33,6 +34,8 @@ pub mod projects;
 #[cfg(feature = "project-reader")]
 pub mod readers;
 mod sandboxes;
+#[cfg(feature = "schedules")]
+pub mod schedules;
 #[cfg(feature = "secrets")]
 pub mod secrets;
 #[cfg(feature = "insights")]
@@ -174,6 +177,9 @@ impl Writer {
         }
         if !cfg!(feature = "events") || !api {
             refuse_active_feeds(&mut db)?;
+        }
+        if !cfg!(feature = "schedules") || !api {
+            refuse_active_schedule(&mut db)?;
         }
         let dir = dir.to_owned();
         Ok(Self(
@@ -348,6 +354,28 @@ fn refuse_active_budgets(db: &mut Client) -> io::Result<()> {
     Ok(())
 }
 
+fn refuse_active_schedule(db: &mut Client) -> io::Result<()> {
+    let installed: bool = db
+        .query_one("SELECT to_regclass('runner_schedules') IS NOT NULL", &[])
+        .map_err(db_error)?
+        .try_get(0)
+        .map_err(db_error)?;
+    if installed
+        && db
+            .query_opt(
+                "SELECT 1 FROM runner_schedules WHERE retired_at IS NULL LIMIT 1",
+                &[],
+            )
+            .map_err(db_error)?
+            .is_some()
+    {
+        return Err(io::Error::other(
+            "withdraw the enrolled schedule before disabling recurring work",
+        ));
+    }
+    Ok(())
+}
+
 fn refuse_active_feeds(db: &mut Client) -> io::Result<()> {
     let installed: bool = db
         .query_one("SELECT to_regclass('runner_event_feeds') IS NOT NULL", &[])
@@ -374,6 +402,9 @@ fn initialize_schema(db: &mut Client) -> io::Result<()> {
         .map_err(db_error)?;
     #[cfg(feature = "events")]
     db.batch_execute(include_str!("pg/events.sql"))
+        .map_err(db_error)?;
+    #[cfg(feature = "schedules")]
+    db.batch_execute(include_str!("pg/schedules.sql"))
         .map_err(db_error)?;
     #[cfg(feature = "handoff")]
     db.batch_execute(include_str!("pg/handoff.sql"))
@@ -1255,5 +1286,7 @@ mod tests {
         budgets::test_budgets(&writer, dir);
         #[cfg(feature = "events")]
         events::test_events(&writer, dir);
+        #[cfg(feature = "schedules")]
+        schedules::test_schedules(&writer, dir);
     }
 }

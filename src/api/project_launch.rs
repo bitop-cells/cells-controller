@@ -384,6 +384,8 @@ mod tests {
             snapshot: None,
             #[cfg(feature = "secrets")]
             secret: None,
+            #[cfg(feature = "schedules")]
+            schedule: Default::default(),
             #[cfg(feature = "volumes")]
             volume: None,
         };
