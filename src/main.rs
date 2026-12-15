@@ -222,26 +222,30 @@ fn agent_reply(sequence: u64, echo: u64, verb: &str, reply: Value) -> io::Result
 }
 impl Hub {
     fn load(dir: &Path, state: PathBuf) -> io::Result<Self> {
-        if !cfg!(feature = "secrets") || env::var_os("CELLS_API").is_none() {
-            match state.join("secret-check.json").symlink_metadata() {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                _ => {
-                    return Err(fail(
-                        "secret checks require a secrets build with the private API",
-                    ));
-                }
-            }
-        }
-        // Never ignore an operator's budget file in a build or listener
-        // configuration that cannot validate it against the private roster.
-        if !cfg!(feature = "budgets") || env::var_os("CELLS_API").is_none() {
-            match state.join("budgets.json").symlink_metadata() {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                _ => {
-                    return Err(fail(
-                        "team budgets require a budgets build with the private API",
-                    ));
-                }
+        // Never silently skip startup policy when a feature or API listener
+        // is missing. Unreadable files and dangling links fail closed too.
+        let api = env::var_os("CELLS_API").is_some();
+        for (name, enabled, message) in [
+            (
+                "secret-check.json",
+                cfg!(feature = "secrets"),
+                "secret checks require a secrets build with the private API",
+            ),
+            (
+                "budgets.json",
+                cfg!(feature = "budgets"),
+                "team budgets require a budgets build with the private API",
+            ),
+            (
+                "project-readers.json",
+                cfg!(feature = "project-reader"),
+                "project readers require a project-reader build with the private API",
+            ),
+        ] {
+            if !(enabled && api)
+                && !matches!(state.join(name).symlink_metadata(),Err(e) if e.kind()==io::ErrorKind::NotFound)
+            {
+                return Err(fail(message));
             }
         }
         let hosts: Vec<String> = fs::read_to_string(dir.join("fleet"))?
@@ -695,6 +699,15 @@ fn main() -> io::Result<()> {
 mod tests {
     use super::*;
     use cells_controller::rejection::no_allocation;
+
+    #[cfg(not(feature = "project-reader"))]
+    #[test]
+    fn project_reader_policy_requires_an_explicit_build() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("project-readers.json"), b"{}").unwrap();
+        let error = Hub::load(dir.path(), dir.path().to_owned()).err().unwrap();
+        assert!(error.to_string().contains("project readers require"));
+    }
 
     #[cfg(feature = "pg")]
     #[test]

@@ -4,6 +4,45 @@ use serde::de::{
 };
 use std::{collections::btree_map::Entry, fmt, marker::PhantomData};
 
+use std::{io::Read, os::unix::fs::MetadataExt};
+
+pub(super) const MAX_BYTES: u64 = 16 * 1024;
+
+pub(super) fn trusted(meta: &fs::Metadata, owner: u32) -> bool {
+    meta.is_file()
+        && meta.nlink() == 1
+        && meta.mode() & 0o7777 == 0o600
+        && meta.uid() == owner
+        && meta.len() <= MAX_BYTES
+}
+
+pub(super) fn policy_file(dir: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
+    let path = dir.join(name);
+    // In the trusted state directory, reject links and special files before
+    // open, which could otherwise block on a FIFO without a writer.
+    let entry = match path.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+        Ok(meta) => meta,
+    };
+    let owner = dir.metadata()?.uid();
+    if !trusted(&entry, owner) {
+        return Err(fail("unsafe or oversized policy file"));
+    }
+    let file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    (&file).take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    let meta = file.metadata()?;
+    if bytes.len() as u64 > MAX_BYTES
+        || !trusted(&meta, owner)
+        || (entry.dev(), entry.ino()) != (meta.dev(), meta.ino())
+    {
+        return Err(fail("unsafe or oversized policy file"));
+    }
+
+    Ok(Some(bytes))
+}
+
 struct Unique<S> {
     limit: usize,
     seed: S,

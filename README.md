@@ -310,6 +310,28 @@ matching installation ID cannot prove a restored backup is current.
 See [the signed tests](https://github.com/bitop-cells/cells-web#verify-shared-team-budgets)
 for the two-runner race and snapshot launch checks.
 
+### Project readers in a disposable installation
+
+The `project-reader` feature enables a separate client certificate for
+one project. In the [signed test](https://github.com/bitop-cells/cells-web#verify-project-specific-credentials),
+`deploy/project_reader.py` creates a fresh key and 30-minute leaf from
+the disposable issuer. Keep the issuer offline. Only the new reader
+directory goes to the launcher. Never add the reader to `accounts.json`.
+
+The operator pre-registers the certificate fingerprint, runner, linked
+member and project in `STATE_DIRECTORY/project-readers.json`. The member
+then approves the exact revision, complete membership and an expiry
+within 15 minutes. Each certificate can receive one grant. A reader
+may only request `GET /v1/project/cells`. The controller checks the
+current assignments and grant together on every read. It sends no
+commands to workers. Issuance and withdrawal create private receipts.
+
+If an answer is lost, use the member's
+[receipt lookup](https://github.com/bitop-cells/cells-docs/blob/main/API.md#project-specific-credentials)
+and compare the original request ID. Revoke the old grant before
+removing its registration or issuing a replacement. Preserve the
+ledger. Removing a file alone does not record a withdrawal.
+
 ### One-use synthetic checks in a disposable installation
 
 The [signed guest test](https://github.com/bitop-cells/cells-web#verify-a-one-use-synthetic-check)

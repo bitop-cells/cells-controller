@@ -46,6 +46,32 @@ class Bootstrap(unittest.TestCase):
         return self.tool("schedule", source, "trust/ca.key", target, "--accounts",
                          "accounts.json", *flags, reject=reject)
 
+    def test_project_reader_uses_its_own_key_and_one_disposable_issuer(self):
+        for bundle in ("bundle", "other"):
+            self.tool("issue", bundle, "127.0.0.1:1", "east.pub", "west.pub")
+        source = self.base / "bundle"
+        pins = source / "controller"
+        before = {f.name: f.read_bytes() for f in pins.iterdir()}
+        leaf_id = self.tool("project_reader", "bundle", "reader").strip()
+        directory = self.base / "reader"
+        self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+        self.assertEqual({f.name for f in directory.iterdir()}, {*PUBLIC, "key.der"})
+        self.assertTrue(all((f.stat().st_mode & 0o777) == 0o600 for f in directory.iterdir()))
+        cert = (directory / "cert.der").read_bytes()
+        self.assertEqual(leaf_id, hashlib.sha256(cert).hexdigest())
+        leaf = x509.load_der_x509_certificate(cert)
+        leaf.verify_directly_issued_by(x509.load_der_x509_certificate(before["ca.der"]))
+        self.assertLessEqual((leaf.not_valid_after_utc - leaf.not_valid_before_utc).total_seconds(), 1805)
+        private = ser.load_der_private_key((directory / "key.der").read_bytes(), None)
+        self.assertEqual(leaf.public_key().public_bytes_raw(), private.public_key().public_bytes_raw())
+        self.assertNotEqual(leaf_id, self.tool("project_reader", "bundle", "second").strip())
+        self.tool("project_reader", "bundle", "reader", reject=True)
+        self.assertEqual(cert, (directory / "cert.der").read_bytes())
+        self.assertEqual(before, {f.name: f.read_bytes() for f in pins.iterdir()})
+        (source / "ca.key").write_bytes((self.base / "other/ca.key").read_bytes())
+        self.tool("project_reader", "bundle", "invalid", reject=True)
+        self.assertFalse((self.base / "invalid").exists())
+
     def test_initial_enrollment_and_rollover(self):
         self.tool("bootstrap", "trust", *self.enroll["east"])
         authority = self.base / "trust"

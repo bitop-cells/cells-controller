@@ -25,6 +25,8 @@ pub use shared as previews;
 pub mod policy;
 pub mod project_network;
 pub mod projects;
+#[cfg(feature = "project-reader")]
+pub mod readers;
 mod sandboxes;
 #[cfg(feature = "secrets")]
 pub mod secrets;
@@ -340,6 +342,9 @@ fn refuse_active_budgets(db: &mut Client) -> io::Result<()> {
 
 fn initialize_schema(db: &mut Client) -> io::Result<()> {
     db.batch_execute(include_str!("ledger.sql"))
+        .map_err(db_error)?;
+    #[cfg(feature = "project-reader")]
+    db.batch_execute(include_str!("pg/readers.sql"))
         .map_err(db_error)?;
     #[cfg(feature = "secrets")]
     db.batch_execute(include_str!("pg/secrets.sql"))
@@ -1203,6 +1208,8 @@ mod tests {
         volumes::test_volumes(&writer);
         #[cfg(feature = "secrets")]
         secrets::test_secrets(&writer);
+        #[cfg(feature = "project-reader")]
+        readers::test_readers(&writer);
         #[cfg(feature = "snapshots")]
         snapshots::test_snapshots(&writer);
         #[cfg(feature = "budgets")]

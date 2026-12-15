@@ -23,6 +23,7 @@ cargo test --locked --quiet --features templates --bin cells-controller
 cargo test --locked --quiet --features volumes --bin cells-controller
 cargo test --locked --quiet --features snapshots --bin cells-controller
 cargo test --locked --quiet --features secrets --bin cells-controller
+cargo test --locked --quiet --features project-reader --bin cells-controller
 cargo test --locked --quiet --features budgets --bin cells-controller
 python3 -B tests/test_roster.py
 python3 -B tests/test_bootstrap.py
@@ -41,3 +42,4 @@ done
 cargo test --locked --all-features --lib isolated_postgres_quota_recovery -- --ignored
 cargo test --locked --features budgets --lib isolated_postgres_quota_recovery -- --ignored
 cargo test --locked --features secrets --lib isolated_postgres_quota_recovery -- --ignored
+cargo test --locked --features project-reader --lib isolated_postgres_quota_recovery -- --ignored

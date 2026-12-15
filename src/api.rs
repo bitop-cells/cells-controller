@@ -3,7 +3,7 @@
 #[cfg(feature = "budgets")]
 mod budgets;
 mod connections;
-#[cfg(feature = "budgets")]
+#[cfg(any(feature = "budgets", feature = "project-reader"))]
 mod identities;
 #[cfg(feature = "insights")]
 mod insights;
@@ -28,6 +28,8 @@ pub(crate) mod policy;
 pub(crate) mod previews;
 mod project_launch;
 mod projects;
+#[cfg(feature = "project-reader")]
+mod readers;
 #[cfg(any(feature = "volumes", feature = "snapshots", feature = "secrets"))]
 mod reserved;
 #[cfg(feature = "secrets")]
@@ -170,12 +172,14 @@ fn validate_compute_owners(map: &Roster) -> io::Result<()> {
 }
 struct Accounts {
     roster: Arc<Roster>,
-    #[cfg(feature = "budgets")]
+    #[cfg(feature = "project-reader")]
+    readers: BTreeMap<String, pg::readers::Binding>,
+    #[cfg(any(feature = "budgets", feature = "project-reader"))]
     initial: BTreeMap<String, Vec<u8>>,
-    #[cfg(feature = "budgets")]
+    #[cfg(any(feature = "budgets", feature = "project-reader"))]
     rotation: Option<Vec<u8>>,
 }
-#[cfg(feature = "budgets")]
+#[cfg(any(feature = "budgets", feature = "project-reader"))]
 fn calendar(dir: &Path) -> io::Result<Option<Vec<u8>>> {
     match fs::read(dir.join("rotation.json")) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -186,23 +190,23 @@ fn calendar(dir: &Path) -> io::Result<Option<Vec<u8>>> {
 fn roster(hub: &Hub) -> io::Result<Accounts> {
     let dir = &hub.credentials;
     let bytes = fs::read(dir.join("accounts.json"))?;
-    #[cfg(feature = "budgets")]
+    #[cfg(any(feature = "budgets", feature = "project-reader"))]
     let mut map = identities::decode(&bytes)?;
-    #[cfg(not(feature = "budgets"))]
+    #[cfg(not(any(feature = "budgets", feature = "project-reader")))]
     let mut map: Roster = serde_json::from_slice(&bytes)?;
     if map.len() > 32 {
         return Err(fail("too many accounts"));
     }
     let mut seen = hub.pins.clone();
     seen.push(hub.operator.clone());
-    #[cfg(feature = "budgets")]
+    #[cfg(any(feature = "budgets", feature = "project-reader"))]
     let mut initial = hub
         .hosts
         .iter()
         .cloned()
         .zip(hub.pins.clone())
         .collect::<BTreeMap<_, _>>();
-    #[cfg(feature = "budgets")]
+    #[cfg(any(feature = "budgets", feature = "project-reader"))]
     if initial
         .insert("operator".into(), hub.operator.clone())
         .is_some()
@@ -217,15 +221,15 @@ fn roster(hub: &Hub) -> io::Result<Accounts> {
         if seen.contains(&pin) {
             return Err(fail("duplicate role pin"));
         }
-        #[cfg(feature = "budgets")]
+        #[cfg(any(feature = "budgets", feature = "project-reader"))]
         if initial.insert(format!("api-{name}"), pin.clone()).is_some() {
             return Err(fail("ambiguous credential name"));
         }
         seen.push(pin);
     }
-    #[cfg(feature = "budgets")]
+    #[cfg(any(feature = "budgets", feature = "project-reader"))]
     let rotation = calendar(dir)?;
-    #[cfg(feature = "budgets")]
+    #[cfg(any(feature = "budgets", feature = "project-reader"))]
     identities::validate_calendar(rotation.as_deref().unwrap_or(b"{}"), &initial)?;
     tasks::configure(&mut map)?;
     validate_compute_owners(&map)?;
@@ -241,18 +245,20 @@ fn roster(hub: &Hub) -> io::Result<Accounts> {
         },
     );
     Ok(Accounts {
+        #[cfg(feature = "project-reader")]
+        readers: readers::load(hub, &map, &initial, rotation.as_deref())?,
         roster: Arc::new(map),
-        #[cfg(feature = "budgets")]
+        #[cfg(any(feature = "budgets", feature = "project-reader"))]
         initial,
-        #[cfg(feature = "budgets")]
+        #[cfg(any(feature = "budgets", feature = "project-reader"))]
         rotation,
     })
 }
 fn authenticate(hub: &Hub, accounts: &Accounts, cert: &[u8]) -> io::Result<String> {
     let pins = link::PinSet::load(&hub.credentials)?;
     // Scheduled activation still uses the current time. Replacing an
-    // identity or its calendar requires revalidating the budget roster.
-    #[cfg(feature = "budgets")]
+    // identity or its calendar requires revalidating the account roster.
+    #[cfg(any(feature = "budgets", feature = "project-reader"))]
     if calendar(&hub.credentials)? != accounts.rotation {
         return Err(fail("credential calendar changed"));
     }
@@ -263,7 +269,7 @@ fn authenticate(hub: &Hub, accounts: &Accounts, cert: &[u8]) -> io::Result<Strin
             format!("api-{name}")
         };
         let der = fs::read(hub.credentials.join(format!("{key}.der")))?;
-        #[cfg(feature = "budgets")]
+        #[cfg(any(feature = "budgets", feature = "project-reader"))]
         if accounts.initial.get(&key) != Some(&der) {
             return Err(fail("credential pin changed"));
         }
@@ -1127,22 +1133,22 @@ where
 }
 pub(super) fn start(listener: TcpListener, hub: Arc<Hub>) -> io::Result<()> {
     let identities = Arc::new(roster(&hub)?);
-    let accounts = identities.roster.clone();
     #[cfg(feature = "policy")]
-    hub.policy.validate(&accounts, hub.writer.as_ref())?;
+    hub.policy
+        .validate(&identities.roster, hub.writer.as_ref())?;
     #[cfg(feature = "snapshots")]
-    snapshots::validate(&hub, &accounts)?;
+    snapshots::validate(&hub, &identities.roster)?;
     #[cfg(feature = "secrets")]
-    secrets::validate(&hub, &accounts)?;
+    secrets::validate(&hub, &identities.roster)?;
     #[cfg(feature = "volumes")]
-    volumes::validate(&hub, &accounts)?;
+    volumes::validate(&hub, &identities.roster)?;
     #[cfg(feature = "budgets")]
     {
         let writer = hub
             .writer
             .as_ref()
             .ok_or_else(|| fail("team budgets require PostgreSQL"))?;
-        let teams = budgets::load(&hub.state, &accounts, &writer.budget_ledger()?)?;
+        let teams = budgets::load(&hub.state, &identities.roster, &writer.budget_ledger()?)?;
         writer.configure_budgets(teams.as_deref())?;
     }
     let maintenance = Arc::downgrade(&hub);
@@ -1174,7 +1180,10 @@ pub(super) fn start(listener: TcpListener, hub: Arc<Hub>) -> io::Result<()> {
                     continue;
                 };
                 let hub = hub.clone();
-                let map = accounts.clone();
+                #[cfg(not(feature = "project-reader"))]
+                let map = identities.roster.clone();
+                #[cfg(feature = "project-reader")]
+                let map = identities.clone();
                 let auth_map = identities.clone();
                 let listener_config = listener_config.clone();
                 tokio::spawn(async move {
@@ -1202,12 +1211,22 @@ pub(super) fn start(listener: TcpListener, hub: Arc<Hub>) -> io::Result<()> {
                     let auth_hub = hub.clone();
                     let cert = cert.clone();
                     let Ok(Ok(actor)) = tokio::task::spawn_blocking(move || {
+                        #[cfg(feature = "project-reader")]
+                        {
+                            readers::authenticate(&auth_hub, &auth_map, cert.as_ref())
+                        }
+                        #[cfg(not(feature = "project-reader"))]
                         authenticate(&auth_hub, &auth_map, cert.as_ref())
                     })
                     .await
                     else {
                         return;
                     };
+                    #[cfg(feature = "project-reader")]
+                    let service = service_fn(move |req| {
+                        readers::serve(hub.clone(), actor.clone(), map.clone(), req)
+                    });
+                    #[cfg(not(feature = "project-reader"))]
                     let service =
                         service_fn(move |req| handle(hub.clone(), actor.clone(), map.clone(), req));
                     let connection = http1::Builder::new()

@@ -1,8 +1,5 @@
 //! Startup policy. Absence leaves budgets alone, while an empty list resets them.
 use super::*;
-use std::{io::Read, os::unix::fs::MetadataExt};
-
-const MAX_BYTES: u64 = 16 * 1024;
 
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -12,42 +9,14 @@ struct Policy {
     teams: Vec<pg::budgets::Team>,
 }
 
-fn trusted(meta: &fs::Metadata, owner: u32) -> bool {
-    meta.is_file()
-        && meta.nlink() == 1
-        && meta.mode() & 0o7777 == 0o600
-        && meta.uid() == owner
-        && meta.len() <= MAX_BYTES
-}
-
 pub(super) fn load(
     dir: &Path,
     roster: &Roster,
     ledger_id: &str,
 ) -> io::Result<Option<Vec<pg::budgets::Team>>> {
-    let path = dir.join("budgets.json");
-    // In the trusted state directory, reject links and special files before
-    // open, which could otherwise block on a FIFO without a writer.
-    let entry = match path.symlink_metadata() {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-        Ok(meta) => meta,
+    let Some(bytes) = identities::policy_file(dir, "budgets.json")? else {
+        return Ok(None);
     };
-    let owner = dir.metadata()?.uid();
-    if !trusted(&entry, owner) {
-        return Err(fail("unsafe or oversized budgets.json"));
-    }
-    let file = fs::File::open(path)?;
-    let mut bytes = Vec::new();
-    (&file).take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
-    let meta = file.metadata()?;
-    if bytes.len() as u64 > MAX_BYTES
-        || !trusted(&meta, owner)
-        || (entry.dev(), entry.ino()) != (meta.dev(), meta.ino())
-    {
-        return Err(fail("unsafe or oversized budgets.json"));
-    }
-
     // Decode the original bytes first so duplicate keys cannot be collapsed.
     // Serde also accepts positional structs. Comparing JSON values rejects
     // those at every level without constraining object key order or whitespace.
@@ -76,8 +45,9 @@ pub(super) fn load(
 
 #[cfg(test)]
 mod tests {
+    use super::super::identities::{MAX_BYTES, trusted};
     use super::*;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
     const DB: &str = "1234567890abcdef1234567890abcdef";
     const RESET: &str =
