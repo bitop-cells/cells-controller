@@ -504,7 +504,7 @@ impl Writer {
                 &format!(
                     "INSERT INTO cp_volumes
                      (id, name, pool_id, owner, team_id, size_gib, state, created_at, updated_at)
-                     VALUES ($1, $2, $3, $4, $5, $6, 'available', clock_timestamp(), clock_timestamp())
+                     VALUES ($1, $2, $3, $4, $5, $6, 'available', now(), now())
                      RETURNING {VOLUME_COLUMNS}"
                 ),
                 &[
@@ -978,7 +978,7 @@ impl Writer {
                     &format!(
                         "INSERT INTO cp_caches
                          (id, name, ecosystem, pool_id, owner, team_id, size_mib, hit_count, last_used_at, created_at)
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, 0, clock_timestamp(), clock_timestamp())
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, 0, now(), now())
                          RETURNING {CACHE_COLUMNS}"
                     ),
                     &[
