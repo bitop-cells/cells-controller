@@ -7,6 +7,11 @@ repository = "https://github.com/bitop-cells/cells-controller"
 
 [features]
 alerts = ["pg", "cells-core/alerts"]
+catalog = ["pg", "cells-core/catalog"]
+control-plane = ["pg", "cells-core/control-plane"]
+long-services = ["pg", "cells-core/long-services"]
+net-plane = ["pg", "cells-core/net-plane"]
+storage-catalog = ["pg", "cells-core/storage-catalog"]
 containers = ["pinned-roster", "terminal", "cells-core/containers"]
 renewal = ["pinned-roster", "cells-core/renewal"]
 suspend = ["pg", "cells-core/suspend"]

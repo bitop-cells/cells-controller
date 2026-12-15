@@ -4,9 +4,13 @@
 mod alerts;
 #[cfg(feature = "budgets")]
 mod budgets;
+#[cfg(feature = "catalog")]
+mod catalog;
 mod connections;
 #[cfg(feature = "containers")]
 mod containers;
+#[cfg(feature = "control-plane")]
+mod control_plane;
 #[cfg(feature = "events")]
 mod events;
 #[cfg(feature = "handoff")]
@@ -31,8 +35,12 @@ pub(crate) mod lifecycle;
     feature = "lifecycle"
 ))]
 mod live;
+#[cfg(feature = "long-services")]
+mod long_services;
 #[cfg(feature = "member")]
 pub(crate) mod member;
+#[cfg(feature = "net-plane")]
+mod net_plane;
 #[cfg(feature = "policy")]
 pub(crate) mod policy;
 #[cfg(feature = "previews")]
@@ -60,6 +68,8 @@ mod scoped;
 pub(crate) mod secrets;
 #[cfg(feature = "snapshots")]
 pub(crate) mod snapshots;
+#[cfg(feature = "storage-catalog")]
+mod storage_catalog;
 mod streams;
 #[cfg(feature = "suspend")]
 mod suspend;
@@ -1112,6 +1122,66 @@ where
         #[cfg(feature = "alerts")]
         if alerts::route(head.uri.path()) {
             return alerts::serve(
+                &hub,
+                &actor,
+                &roster,
+                head.method.as_str(),
+                head.uri.path(),
+                key,
+                &bytes,
+            );
+        }
+        #[cfg(feature = "control-plane")]
+        if control_plane::route(head.uri.path()) {
+            return control_plane::serve(
+                &hub,
+                &actor,
+                &roster,
+                head.method.as_str(),
+                head.uri.path(),
+                key,
+                &bytes,
+            );
+        }
+        #[cfg(feature = "catalog")]
+        if catalog::route(head.uri.path()) {
+            return catalog::serve(
+                &hub,
+                &actor,
+                &roster,
+                head.method.as_str(),
+                head.uri.path(),
+                key,
+                &bytes,
+            );
+        }
+        #[cfg(feature = "net-plane")]
+        if net_plane::route(head.uri.path()) {
+            return net_plane::serve(
+                &hub,
+                &actor,
+                &roster,
+                head.method.as_str(),
+                head.uri.path(),
+                key,
+                &bytes,
+            );
+        }
+        #[cfg(feature = "storage-catalog")]
+        if storage_catalog::route(head.uri.path()) {
+            return storage_catalog::serve(
+                &hub,
+                &actor,
+                &roster,
+                head.method.as_str(),
+                head.uri.path(),
+                key,
+                &bytes,
+            );
+        }
+        #[cfg(feature = "long-services")]
+        if long_services::route(head.uri.path()) {
+            return long_services::serve(
                 &hub,
                 &actor,
                 &roster,

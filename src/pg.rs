@@ -4,9 +4,13 @@
 pub mod alerts;
 #[cfg(feature = "budgets")]
 pub mod budgets;
+#[cfg(feature = "catalog")]
+pub mod catalog;
 pub mod connections;
 #[cfg(feature = "containers")]
 pub mod containers;
+#[cfg(feature = "control-plane")]
+pub mod control_plane;
 #[cfg(feature = "events")]
 pub mod events;
 #[cfg(feature = "handoff")]
@@ -26,6 +30,10 @@ pub mod lifecycle;
     feature = "lifecycle"
 ))]
 mod live;
+#[cfg(feature = "long-services")]
+pub mod long_services;
+#[cfg(feature = "net-plane")]
+pub mod net_plane;
 #[cfg(test)]
 mod network;
 #[cfg(any(feature = "previews", feature = "member"))]
@@ -49,6 +57,8 @@ pub mod secrets;
 pub use sandboxes::history::History;
 #[cfg(feature = "snapshots")]
 pub mod snapshots;
+#[cfg(feature = "storage-catalog")]
+pub mod storage_catalog;
 #[cfg(feature = "suspend")]
 pub mod suspend;
 pub mod tasks;
@@ -543,6 +553,21 @@ fn initialize_schema(db: &mut Client) -> io::Result<()> {
         .map_err(db_error)?;
     #[cfg(feature = "alerts")]
     db.batch_execute(include_str!("pg/alerts.sql"))
+        .map_err(db_error)?;
+    #[cfg(feature = "control-plane")]
+    db.batch_execute(include_str!("pg/control_plane.sql"))
+        .map_err(db_error)?;
+    #[cfg(feature = "catalog")]
+    db.batch_execute(include_str!("pg/catalog.sql"))
+        .map_err(db_error)?;
+    #[cfg(feature = "net-plane")]
+    db.batch_execute(include_str!("pg/net_plane.sql"))
+        .map_err(db_error)?;
+    #[cfg(feature = "storage-catalog")]
+    db.batch_execute(include_str!("pg/storage_catalog.sql"))
+        .map_err(db_error)?;
+    #[cfg(feature = "long-services")]
+    db.batch_execute(include_str!("pg/long_services.sql"))
         .map_err(db_error)?;
     Ok(())
 }
@@ -1443,5 +1468,15 @@ mod tests {
         suspend::test_suspend(&writer, &mut ledger);
         #[cfg(feature = "alerts")]
         alerts::tests::test_alerts(&writer, &mut ledger);
+        #[cfg(feature = "control-plane")]
+        control_plane::tests::test_control_plane(&writer);
+        #[cfg(feature = "catalog")]
+        catalog::test_catalog(&writer);
+        #[cfg(feature = "net-plane")]
+        net_plane::test_net_plane(&writer);
+        #[cfg(feature = "storage-catalog")]
+        storage_catalog::test_storage_catalog(&writer);
+        #[cfg(feature = "long-services")]
+        long_services::test_long_services(&writer);
     }
 }
