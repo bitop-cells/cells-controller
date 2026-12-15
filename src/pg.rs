@@ -3,12 +3,15 @@
 #[cfg(feature = "budgets")]
 pub mod budgets;
 pub mod connections;
+#[cfg(feature = "handoff")]
+pub mod handoff;
 #[cfg(feature = "lifecycle")]
 pub mod lifecycle;
 #[cfg(any(
     feature = "terminal",
     feature = "previews",
     feature = "member",
+    feature = "handoff",
     feature = "secrets",
     feature = "snapshots",
     feature = "volumes",
@@ -342,6 +345,9 @@ fn refuse_active_budgets(db: &mut Client) -> io::Result<()> {
 
 fn initialize_schema(db: &mut Client) -> io::Result<()> {
     db.batch_execute(include_str!("ledger.sql"))
+        .map_err(db_error)?;
+    #[cfg(feature = "handoff")]
+    db.batch_execute(include_str!("pg/handoff.sql"))
         .map_err(db_error)?;
     #[cfg(feature = "project-reader")]
     db.batch_execute(include_str!("pg/readers.sql"))
@@ -1210,6 +1216,8 @@ mod tests {
         secrets::test_secrets(&writer);
         #[cfg(feature = "project-reader")]
         readers::test_readers(&writer);
+        #[cfg(feature = "handoff")]
+        handoff::test_handoff(&writer);
         #[cfg(feature = "snapshots")]
         snapshots::test_snapshots(&writer);
         #[cfg(feature = "budgets")]

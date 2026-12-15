@@ -1,8 +1,8 @@
-"""Create one short-lived project reader identity in the offline test lab.
+"""Create one short-lived scoped client identity in the offline test lab.
 
 Use a fresh disposable issue.py bundle. Only the new directory goes to
-the reader launcher. The printed certificate fingerprint is public. The
-member must separately authorize its exact project and expiry.
+the selected launcher. The printed certificate fingerprint is public. The
+member must authorize a project revision or a running Cell separately.
 """
 import datetime as dt
 import hashlib
@@ -17,7 +17,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.x509.oid import ExtendedKeyUsageOID as Usage, NameOID
 
 
-def issue(bundle, out):
+def issue(bundle, out, *, handoff=False):
     root = bundle / "controller"
     ca = x509.load_der_x509_certificate((root / "ca.der").read_bytes())
     signer = ser.load_der_private_key((bundle / "ca.key").read_bytes(), None)
@@ -36,8 +36,9 @@ def issue(bundle, out):
     ca.verify_directly_issued_by(ca)
     server.verify_directly_issued_by(ca)
     key = Ed25519PrivateKey.generate()
+    common_name = "Cells handoff agent" if handoff else "Cells project reader"
     leaf = (x509.CertificateBuilder().issuer_name(ca.subject)
-            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Cells project reader")]))
+            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)]))
             .serial_number(x509.random_serial_number()).public_key(key.public_key())
             .not_valid_before(now - dt.timedelta(seconds=5)).not_valid_after(end)
             .add_extension(x509.BasicConstraints(ca=False, path_length=None), True)
@@ -61,7 +62,7 @@ def issue(bundle, out):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        raise SystemExit("project_reader.py DISPOSABLE-BUNDLE NEW-PRIVATE-DIRECTORY")
+    if len(sys.argv) != 3 and not (len(sys.argv) == 4 and sys.argv[3] == "--handoff"):
+        raise SystemExit("project_reader.py DISPOSABLE-BUNDLE NEW-PRIVATE-DIRECTORY [--handoff]")
     os.umask(0o077)
-    print(issue(Path(sys.argv[1]), Path(sys.argv[2])))
+    print(issue(Path(sys.argv[1]), Path(sys.argv[2]), handoff=len(sys.argv) == 4))

@@ -1,9 +1,9 @@
 //! Project-only certificates take a separate path after mutual TLS. They
 //! never become roster accounts, even when another optional API is enabled.
+use super::scoped::{Peer, digest};
 use super::*;
 use cells_core::project::reader::{Grant, PATH, fingerprint};
 use pg::readers::{Action, Binding, Error};
-use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const PREFIX: &str = "/v1/compute/project-readers/";
@@ -13,16 +13,6 @@ const PREFIX: &str = "/v1/compute/project-readers/";
 struct Enrolled {
     version: u32,
     readers: Vec<Binding>,
-}
-
-fn digest(der: &[u8]) -> String {
-    use std::fmt::Write;
-    Sha256::digest(der)
-        .iter()
-        .fold(String::with_capacity(64), |mut out, byte| {
-            write!(out, "{byte:02x}").expect("writing to String");
-            out
-        })
 }
 
 pub(super) fn load(
@@ -76,20 +66,6 @@ fn parse(
         }
     }
     Ok(out)
-}
-
-#[derive(Clone)]
-pub(super) enum Peer {
-    Account(String),
-    Reader(Binding),
-}
-
-pub(super) fn authenticate(hub: &Hub, identities: &Accounts, cert: &[u8]) -> io::Result<Peer> {
-    if let Some(b) = identities.readers.get(&digest(cert)) {
-        // An exact leaf only. A scheduled predecessor is not a reader.
-        return Ok(Peer::Reader(b.clone()));
-    }
-    super::authenticate(hub, identities, cert).map(Peer::Account)
 }
 
 enum Operation {
@@ -151,6 +127,8 @@ where
     let path = request.uri().path();
     // This is the sole fall-through to the general API.
     let (binding, verb) = match peer {
+        #[cfg(feature = "handoff")]
+        Peer::Agent(_) => return Ok(denied()),
         Peer::Reader(b) if path == PATH && request.method() == "GET" => (b, "read"),
         Peer::Reader(_) => return Ok(denied()),
         Peer::Account(actor) => {

@@ -1,8 +1,10 @@
 //! Local policy for one resource retained outside a Cell's lease. The
 //! private controller and worker each have to agree on this exact binding.
 use super::*;
+#[cfg(any(feature = "volumes", feature = "snapshots", feature = "secrets"))]
 use std::os::unix::fs::MetadataExt;
 
+#[cfg(any(feature = "volumes", feature = "snapshots", feature = "secrets"))]
 pub(super) fn load<T>(
     dir: &Path,
     file: &str,

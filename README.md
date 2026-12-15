@@ -310,6 +310,46 @@ matching installation ID cannot prove a restored backup is current.
 See [the signed tests](https://github.com/bitop-cells/cells-web#verify-shared-team-budgets)
 for the two-runner race and snapshot launch checks.
 
+### Transfer command access between two agents
+
+The optional `handoff` feature lets a member authorize a sender and a
+recipient for one running, first-generation Ubuntu Cell. Keep the test
+on a disposable PostgreSQL ledger and a private ARM64 worker. Use an
+offline dedicated runner explicitly linked to the member. The runner
+keeps its original quota, access and responsibility for deletion.
+
+Run `python3 -B deploy/project_reader.py DISPOSABLE-BUNDLE NEW-DIRECTORY --handoff`
+twice with distinct output directories on the offline issuer. Each
+invocation prints a leaf fingerprint. Give each agent only its own
+directory. Keep both agents out of the roster and pin schedules.
+Install `handoff.json` in the controller state directory with mode
+`0600` before startup. Substitute the actual labels and fingerprints.
+
+```json
+{
+  "version": 1,
+  "owner": "member-one",
+  "runner": "runner-one",
+  "host": "worker-east",
+  "sender": "<first leaf SHA-256>",
+  "recipient": "<second leaf SHA-256>"
+}
+```
+
+The linked member binds the exact Cell, lease and pair through
+`POST /v1/compute/handoff/bind`. Retain the request ID as the binding
+ID. The agents use only `/v1/handoff`. A pending offer freezes commands.
+Acceptance transfers new command access once. The member can revoke at
+any time during the binding. Revocation does not undo admitted work or
+stop a background process.
+
+Recover a missing reply by the original participant's request ID. A
+command without a confirmed outcome blocks subsequent agent work.
+Preserve the ledger, withdraw access, then stop and delete through
+the original runner. Require verified disk and unit removal. See the
+[private protocol](https://github.com/bitop-cells/cells-docs/blob/main/API.md#agent-handoff)
+and [lab guide](https://docs.cells.bitop.dev/docs/operators/management#hand-off-a-running-cell).
+
 ### Project readers in a disposable installation
 
 The `project-reader` feature enables a separate client certificate for

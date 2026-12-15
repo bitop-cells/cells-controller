@@ -6,6 +6,7 @@ publish = false
 repository = "https://github.com/bitop-cells/cells-controller"
 
 [features]
+handoff = ["pg","cells-core/handoff"]
 project-reader = ["pg", "cells-core/project-reader"]
 secrets = ["pg", "cells-core/secrets"]
 budgets = ["pg"]

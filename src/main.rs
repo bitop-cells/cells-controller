@@ -85,6 +85,8 @@ impl Session {
     }
 }
 struct Job {
+    #[cfg(feature = "handoff")]
+    handoff: Option<Box<api::handoff::Dispatch>>,
     #[cfg(feature = "secrets")]
     secret: Option<Box<api::secrets::Dispatch>>,
     #[cfg(feature = "lifecycle")]
@@ -116,6 +118,8 @@ impl Job {
             (false, _) => (false, 5, LINK_READ.as_secs(), 95),
         };
         let job = Self {
+            #[cfg(feature = "handoff")]
+            handoff: None,
             #[cfg(feature = "secrets")]
             secret: None,
             #[cfg(feature = "lifecycle")]
@@ -235,6 +239,11 @@ impl Hub {
                 "budgets.json",
                 cfg!(feature = "budgets"),
                 "team budgets require a budgets build with the private API",
+            ),
+            (
+                "handoff.json",
+                cfg!(feature = "handoff"),
+                "handoff requires a handoff build with the private API",
             ),
             (
                 "project-readers.json",
@@ -545,6 +554,16 @@ impl Hub {
                         }
                         #[cfg(feature = "pg")]
                         let sample = observations::before(self, alias, &job.args);
+                        // Final command admission happens on this worker's serial
+                        // queue, after any waiting and before I/O. A stale role
+                        // or lease cannot authorize a delayed command.
+                        #[cfg(feature = "handoff")]
+                        if let Some(dispatch) = &job.handoff
+                            && !dispatch.admit(self, alias, &job)
+                        {
+                            let _ = job.reply.send(Err(job.cancelled()));
+                            continue;
+                        }
                         let mut response = exchange(&job.args, job.read_timeout)?;
                         #[cfg(feature = "pg")]
                         if let Some(started) = sample {
@@ -699,6 +718,15 @@ fn main() -> io::Result<()> {
 mod tests {
     use super::*;
     use cells_controller::rejection::no_allocation;
+
+    #[cfg(not(feature = "handoff"))]
+    #[test]
+    fn handoff_policy_requires_an_explicit_build() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("handoff.json"), b"{}").unwrap();
+        let e = Hub::load(dir.path(), dir.path().to_owned()).err().unwrap();
+        assert!(e.to_string().contains("handoff requires"));
+    }
 
     #[cfg(not(feature = "project-reader"))]
     #[test]
