@@ -232,6 +232,8 @@ impl Writer {
             }
             let mut out = Vec::with_capacity(ordered.len());
             let mut listed = 0usize;
+            #[cfg(feature = "policy")]
+            super::policy::workspace_limits(tx, &names, &mut ordered)?;
             for (name, quota) in ordered {
                 let mut cells = by_actor.remove(name).unwrap_or_default();
                 cells.sort_by(|a, b| a.id.cmp(&b.id));

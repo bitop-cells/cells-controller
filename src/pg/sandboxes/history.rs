@@ -161,7 +161,7 @@ pub(crate) fn test_history(writer: &Writer) {
         let mut db = writer.0.lock().unwrap();
         db.batch_execute("CREATE SCHEMA rc39_history; SET search_path TO rc39_history")
             .unwrap();
-        db.batch_execute(include_str!("../../ledger.sql")).unwrap();
+        crate::pg::initialize_schema(&mut db).unwrap();
     }
     reader_path("SET search_path TO rc39_history");
 

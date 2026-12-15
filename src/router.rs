@@ -52,6 +52,12 @@ fn inventory(c: &mut Controller, host: &str, response: Value) -> Result<Vec<Valu
         .clone();
     let mut records = Vec::new();
     for item in &mut items {
+        // A list only reconciles its authenticated host. Validate the
+        // entire response before it can remove even one old assignment.
+        if item.get("host").is_some_and(|reported| reported != host) || item.get("error").is_some()
+        {
+            return Err(error("bad inventory"));
+        }
         let name = item["name"].as_str().ok_or_else(|| error("missing name"))?;
         let id = item["id"].as_str().ok_or_else(|| error("missing ID"))?;
         records.push((name.to_owned(), id.to_owned()));
@@ -65,6 +71,24 @@ fn require_alias(hosts: &[String], host: &str) -> Result<()> {
         return Err(error("host not in fleet"));
     }
     Ok(())
+}
+
+fn delete_receipt(id: &str, host: &str, reply: Result<Value>) -> Result<Value> {
+    if reply.as_ref().is_err_and(crate::rejection::delete_refused) {
+        return reply;
+    }
+    // Accounting reads identity even from errors. Keep only the routed host on failure.
+    reply
+        .ok()
+        .filter(|v| {
+            v["id"] == id
+                && v["state"] == "deleted"
+                && v["disk_removed"] == true
+                && v["unit_removed"] == true
+                && v.get("error").is_none()
+                && v.get("host").is_none_or(|h| h == host)
+        })
+        .ok_or_else(|| json!({"error":"unconfirmed delete","host":host}))
 }
 
 impl Router<'_> {
@@ -268,18 +292,132 @@ impl Router<'_> {
                     .or(known.as_deref())
                     .ok_or_else(|| error("unknown ID; run cells-ctl list to refresh"))?;
                 require_alias(hosts, target)?;
-                let reply = (self.send)(target, args)?;
-                if *cmd == "delete" && reply["id"] == id && reply["state"] == "deleted" {
+                let reply = (self.send)(target, args);
+                if *cmd == "delete" {
+                    let receipt = delete_receipt(id, target, reply)?;
                     Controller::open(dir)
                         .map_err(error)?
                         .deleted(id, target)
                         .map_err(error)?;
+                    receipt
+                } else {
+                    reply?
                 }
-                reply
             }
             _ => return Err(error("invalid fleet operation")),
         };
         Ok(answer)
+    }
+}
+
+#[cfg(test)]
+mod delete_tests {
+    use super::*;
+
+    const ID: &str = "c-0123456789abcdef0123456789abcdef";
+
+    fn receipt() -> Value {
+        json!({"id":ID,"state":"deleted","disk_removed":true,"unit_removed":true})
+    }
+
+    #[test]
+    fn only_complete_receipts_confirm_the_requested_delete() {
+        let check = |reply| delete_receipt(ID, "worker", reply);
+        assert_eq!(check(Ok(receipt())), Ok(receipt()));
+        for reason in ["stale Cell generation", "delete not sent"] {
+            let refusal = Err(error(reason));
+            assert_eq!(check(refusal.clone()), refusal);
+        }
+        let reject = |reply| {
+            assert_eq!(
+                check(reply),
+                Err(json!({"error":"unconfirmed delete","host":"worker"}))
+            );
+        };
+        reject(Ok(Value::Null));
+        reject(Err(receipt()));
+        reject(Err(json!({"error":"stale Cell generation","id":ID})));
+        let failure = json!({"error":"private detail","id":"c-other","host":"other"});
+        reject(Err(failure));
+        for field in ["id", "state", "disk_removed", "unit_removed"] {
+            let mut v = receipt();
+            v.as_object_mut().unwrap().remove(field);
+            reject(Ok(v));
+        }
+        for (field, value) in [
+            ("id", json!("c-0123456789abcdef0123456789abcdee")),
+            ("id", json!(format!("{ID}@7"))),
+            ("id", json!(123)),
+            ("state", json!("stopped")),
+            ("host", json!("other")),
+            ("error", json!("private detail")),
+            ("error", Value::Null),
+            ("disk_removed", json!(false)),
+            ("unit_removed", json!(false)),
+            ("disk_removed", json!("true")),
+            ("unit_removed", json!(1)),
+        ] {
+            let mut v = receipt();
+            v[field] = value;
+            reject(Ok(v));
+        }
+    }
+
+    #[test]
+    fn contradictory_inventory_preserves_the_whole_assignment() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Controller::Local(crate::fleet::Controller::open(dir.path()).unwrap());
+        let current = json!({"name":"demo","id":ID,"host":"worker"});
+        inventory(&mut store, "worker", json!([current])).unwrap();
+        for field in [
+            json!({"host":"other"}),
+            json!({"host":null}),
+            json!({"error":"failed"}),
+        ] {
+            let mut bad = field;
+            bad["id"] = json!("c-0123456789abcdef0123456789abcdee");
+            bad["name"] = json!("second");
+            let response =
+                json!([{"name":"replacement","id":"c-22222222222222222222222222222222"},bad]);
+            assert!(inventory(&mut store, "worker", response).is_err());
+            assert_eq!(store.destination(ID).unwrap().as_deref(), Some("worker"));
+            assert_eq!(store.assigned("replacement").unwrap(), None);
+        }
+    }
+
+    #[cfg(not(feature = "pg"))]
+    #[test]
+    fn qualified_delete_keeps_the_assignment_until_confirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = || Controller::open(dir.path()).unwrap();
+        store()
+            .observe("worker", &[("demo".into(), ID.into())])
+            .unwrap();
+        let hosts = ["other".into(), "worker".into()];
+        let reference = format!("{ID}@7");
+        let args = ["delete", reference.as_str()];
+        let execute = |reply: &Value| {
+            let send = |host: &str, cmd: &[&str]| {
+                assert_eq!(host, "worker");
+                assert_eq!(cmd, args);
+                Ok(reply.clone())
+            };
+            Router {
+                dir: dir.path(),
+                hosts: &hosts,
+                send: &send,
+                legacy: None,
+            }
+            .execute(&args, None)
+        };
+        let mut v = receipt();
+        v["host"] = json!("worker");
+        v["disk_removed"] = json!(false);
+        assert!(execute(&v).is_err());
+        assert_eq!(store().destination(ID).unwrap().as_deref(), Some("worker"));
+        v["disk_removed"] = json!(true);
+        assert_eq!(execute(&v), Ok(v));
+        assert_eq!(store().assigned("demo").unwrap(), None);
     }
 }
 

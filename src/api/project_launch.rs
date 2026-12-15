@@ -378,6 +378,8 @@ mod tests {
             member_access: Default::default(),
             #[cfg(feature = "lifecycle")]
             lifecycle: Default::default(),
+            #[cfg(feature = "policy")]
+            policy: Default::default(),
         };
         let (obj, spec) = request(json!({}));
         let decide = |a: &Account, admin, spec: &Launch| {

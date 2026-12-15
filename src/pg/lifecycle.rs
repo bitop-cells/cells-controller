@@ -234,11 +234,11 @@ impl Writer {
         {
             return None;
         }
-        target.lock(&mut tx)?;
         // Serialize against all ordinary lifecycle intents through the same
         // transaction lock as the existing operations audit trigger.
         tx.query_one("SELECT pg_advisory_xact_lock(438496305003)", &[])
             .ok()?;
+        target.lock(&mut tx)?;
         let allocation = live::resolve_in(
             &mut tx,
             target.runner(),
@@ -325,6 +325,9 @@ impl Writer {
         let mut db = self.0.lock().ok()?;
         Self::primary(db.query_one("SELECT NOT pg_is_in_recovery()", &[]).ok());
         let mut tx = db.transaction().ok()?;
+        // Match inventory and claim lock order before locking the assignment.
+        tx.query_one("SELECT pg_advisory_xact_lock(438496305003)", &[])
+            .ok()?;
         let result = reply
             .and_then(|v| t.receipt(v, lease))
             .filter(|_| t.lock(&mut tx).is_some());

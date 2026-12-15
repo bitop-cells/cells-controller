@@ -15,6 +15,8 @@ pub(crate) mod lifecycle;
 mod live;
 #[cfg(feature = "member")]
 pub(crate) mod member;
+#[cfg(feature = "policy")]
+pub(crate) mod policy;
 #[cfg(feature = "previews")]
 pub(crate) mod previews;
 mod project_launch;
@@ -232,7 +234,7 @@ fn response_for(role: &Role, r: Reply) -> Answer {
         Ok(v) => reply(200, v),
         Err(e) => reply(
             match e["error"].as_str() {
-                Some("quota exceeded") => 429,
+                Some("quota exceeded" | "launches paused") => 429,
                 Some("operation not found") if *role == Role::Manager => 404,
                 _ if *role == Role::Manager && cells_controller::rejection::precondition(&e) => 412,
                 _ => 409,
@@ -320,10 +322,13 @@ fn preview(hub: &Hub, actor: &str, account: &Account, key: Option<&str>, body: V
     let Some(writer) = hub.writer.as_ref() else {
         return failed();
     };
-    let result = match writer.quota_full(actor, account.quota) {
+    let result = match writer.runner_admission(actor, account.quota) {
         Err(_) => return error(503, "quota unavailable"),
-        Ok(true) => Assessment::blocked(Constraint::QuotaExceeded),
-        Ok(false) => Router {
+        Ok(cap) if cap.paused => Assessment::blocked(Constraint::RunnerPolicy),
+        Ok(cap) if cap.used >= i64::from(cap.quota) => {
+            Assessment::blocked(Constraint::QuotaExceeded)
+        }
+        Ok(_) => Router {
             dir: &hub.state,
             hosts: &hub.hosts,
             // Inspections are advisory. Never queue a preview for a full lifecycle timeout.
@@ -390,6 +395,19 @@ fn route(
         return preview(hub, actor, account, key, body);
     }
     if method == "GET" && path == "/v1/me" {
+        #[cfg(feature = "policy")]
+        if account.dedicated_runner() && account.compute_owner.is_some() {
+            let Some(limit) = hub
+                .writer
+                .as_ref()
+                .and_then(|w| w.runner_admission(actor, account.quota).ok())
+            else {
+                return failed();
+            };
+            let mut effective = account.clone();
+            effective.quota = limit.quota;
+            return tasks::identity(&effective, actor);
+        }
         return tasks::identity(account, actor);
     }
     if path == "/v1/tasks" || path.starts_with("/v1/tasks/") {
@@ -552,13 +570,21 @@ fn route(
         // guest. Check its recorded launch network together with ownership in
         // one ledger read.
         let guarded = matches!((method, rest), ("POST", ["start" | "exec"]));
-        if !admin && (!fleet || guarded) {
-            match pg::access(&dir, actor, id) {
-                Ok(a) if project_launch::permits(fleet, account.approval(), guarded, a) => (),
+        let authorized_host = if !admin && (!fleet || guarded) {
+            match pg::access_target(&dir, actor, id) {
+                Ok((a, Some(host)))
+                    if project_launch::permits(fleet, account.approval(), guarded, a) =>
+                {
+                    Some(host)
+                }
                 Ok(_) => return denied(),
                 Err(_) => return failed(),
             }
-        }
+        } else {
+            None
+        };
+        let call =
+            |args: &[&str]| hub.execute_bound(args, None, principal, authorized_host.as_deref());
         let op = match (method, rest) {
             ("GET", []) => return outcome(call(&["status", id])),
             ("GET", ["metrics"]) => return outcome(call(&["stats", id])),
@@ -854,6 +880,10 @@ where
             .headers
             .get("idempotency-key")
             .map(|v| v.to_str().unwrap_or(""));
+        #[cfg(feature = "policy")]
+        if head.uri.path() == policy::PATH {
+            return policy::serve(&hub, &actor, &roster, head.method.as_str(), key, &bytes);
+        }
         #[cfg(feature = "lifecycle")]
         if let Some(route) = lifecycle::Route::parse(head.uri.path()) {
             return route.serve(&hub, &actor, &roster, head.method.as_str(), key, &bytes);
@@ -940,6 +970,8 @@ where
 }
 pub(super) fn start(listener: TcpListener, hub: Arc<Hub>) -> io::Result<()> {
     let accounts = Arc::new(roster(&hub)?);
+    #[cfg(feature = "policy")]
+    hub.policy.validate(&accounts, hub.writer.as_ref())?;
     let maintenance = Arc::downgrade(&hub);
     thread::spawn(move || {
         while let Some(hub) = maintenance.upgrade() {
@@ -1090,6 +1122,8 @@ pub(crate) mod tests {
             member_access: Default::default(),
             #[cfg(feature = "lifecycle")]
             lifecycle: Default::default(),
+            #[cfg(feature = "policy")]
+            policy: Default::default(),
         }
     }
 

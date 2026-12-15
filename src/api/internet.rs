@@ -346,6 +346,8 @@ mod tests {
             member_access: Default::default(),
             #[cfg(feature = "lifecycle")]
             lifecycle: Default::default(),
+            #[cfg(feature = "policy")]
+            policy: Default::default(),
         };
         let name = "sandbox-0123456789ab";
         let (obj, spec) = request(json!({}));

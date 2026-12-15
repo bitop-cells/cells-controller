@@ -236,6 +236,32 @@ An empty inventory alone cannot release quota for an unconfirmed member
 deletion. Verify both the unit and the disk before resolving a reservation.
 Keep this experiment out of the standard deployment.
 
+### Runner quotas in the disposable stack
+
+The optional `policy` feature supports [administrator review](https://github.com/bitop-cells/cells-web/blob/main/PORTAL.md#runner-policy-in-the-disposable-stack)
+of dedicated runners linked to members. The controller accepts a listed
+human manager only with an independent signed assertion from the portal.
+The configured quota remains the ceiling. Neither an owner nor a network
+approval can be changed through this interface.
+
+The controller records the decision and audit event as a single row in
+`runner_policy_events`. It compares the reviewed runner, revision and
+reservation count while holding the same PostgreSQL transaction lock
+as launch and inventory reconciliation. A pause only blocks new
+allocations. Current assignments, including stopped Cells, stay charged.
+
+Restore each original quota and clear pauses before changing a roster
+binding, removing the administration key or downgrading. Drain a runner
+before assigning its name to another member. This build refuses to start
+with unresolved restrictions it cannot enforce. Older builds predate
+that guard. Use only a disposable ledger for this experiment.
+
+An ordinary delete needs the matching Cell and host plus evidence of
+unit and disk removal. An uncertain result holds the reservation even
+after an empty listing. A confirmed stale generation or unsent request
+records `delete-refused` and leaves the allocation intact. Only independent
+cleanup can then release that allocation.
+
 ## Compute groups
 
 Deploy the additive ledger schema and controller before enabling the new

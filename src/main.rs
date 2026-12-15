@@ -137,6 +137,8 @@ impl Job {
 struct Hub {
     #[cfg(feature = "lifecycle")]
     lifecycle: api::lifecycle::Registry,
+    #[cfg(feature = "policy")]
+    policy: api::policy::Authority,
     hosts: Vec<String>,
     sessions: Mutex<HashMap<String, Session>>,
     #[cfg(feature = "pg")]
@@ -170,6 +172,11 @@ fn agent_reply(sequence: u64, echo: u64, verb: &str, reply: Value) -> io::Result
     if let Some(v) = reply.get("ok") {
         Ok(Ok(v.clone()))
     } else if reply["error"].is_string() {
+        // The guest supervisor checks the generation before begin_delete.
+        // A worker must never claim a controller-side admission failure.
+        if verb == "delete" && reply != json!({"error":"stale Cell generation"}) {
+            return Ok(Err(json!({"error":"unconfirmed delete"})));
+        }
         // Derive this marker here, never trust a peer-supplied marker.
         let refused = cells_controller::rejection::admission_refused(verb, &reply);
         let mut error = json!({"error":reply["error"]});
@@ -221,6 +228,8 @@ impl Hub {
             member_access: api::member::Registry::load(&state)?,
             #[cfg(feature = "lifecycle")]
             lifecycle: api::lifecycle::Registry::load(&state)?,
+            #[cfg(feature = "policy")]
+            policy: api::policy::Authority::load(&state)?,
             state,
             credentials: dir.into(),
             pins,
@@ -239,14 +248,23 @@ impl Hub {
     fn dispatch(&self, alias: &str, args: &[&str], bounded: bool) -> Reply {
         let (reply, rx) = mpsc::sync_channel(1);
         let (job, timeout) = Job::new(args, bounded, reply, Instant::now());
-        self.sessions
+        let submitted = self
+            .sessions
             .lock()
             .unwrap()
             .get_mut(alias)
-            .ok_or_else(|| missing(alias))?
-            .submit(job)?;
+            .ok_or_else(|| missing(alias))
+            .and_then(|session| session.submit(job));
+        if args.first() == Some(&"delete") && submitted.is_err() {
+            return Err(json!({"error":"delete not sent"}));
+        }
+        submitted?;
         let mut result = rx.recv_timeout(timeout).map_err(|_| missing(alias))??;
         if let Some(obj) = result.as_object_mut() {
+            if args.first() == Some(&"delete") && obj.get("host").is_some_and(|host| host != alias)
+            {
+                return Err(missing(alias));
+            }
             obj.insert("host".into(), json!(alias));
             if args == ["inspect"] {
                 obj.insert(
@@ -270,11 +288,25 @@ impl Hub {
         let reply = self.execute(&args, pin.as_deref(), ("operator", 0));
         link::send(&mut conn, &reply)
     }
-    fn execute(&self, args: &[&str], pin: Option<&str>, _principal: (&str, u16)) -> Reply {
+    fn execute(&self, args: &[&str], pin: Option<&str>, principal: (&str, u16)) -> Reply {
+        self.execute_bound(args, pin, principal, None)
+    }
+    fn execute_bound(
+        &self,
+        args: &[&str],
+        pin: Option<&str>,
+        _principal: (&str, u16),
+        authorized_host: Option<&str>,
+    ) -> Reply {
         let router = Router {
             dir: &self.state,
             hosts: &self.hosts,
             send: &|alias, cmd| {
+                // An authorization target can narrow normal routing. Unlike
+                // an operator pin, it cannot substitute for a missing assignment.
+                if authorized_host.is_some_and(|expected| expected != alias) {
+                    return Err(json!({"error":"assignment changed"}));
+                }
                 if matches!(cmd, ["run" | "create" | "clone", ..])
                     && self
                         .sites
@@ -426,9 +458,12 @@ impl Hub {
                                 .as_ref()
                                 .is_some_and(|a| !a.dispatch(self, alias));
                         if cancelled {
-                            let _ = job
-                                .reply
-                                .send(Err(json!({"error":"host busy; request not sent"})));
+                            let message = if job.args.first().is_some_and(|v| v == "delete") {
+                                "delete not sent"
+                            } else {
+                                "host busy; request not sent"
+                            };
+                            let _ = job.reply.send(Err(json!({"error":message})));
                             continue;
                         }
                         #[cfg(feature = "lifecycle")]
@@ -591,6 +626,53 @@ fn main() -> io::Result<()> {
 mod tests {
     use super::*;
     use cells_controller::rejection::no_allocation;
+
+    #[cfg(feature = "pg")]
+    #[test]
+    fn dispatch_does_not_relabel_a_wrong_host_delete() {
+        let hub = api::tests::isolated_hub();
+        let (tx, rx) = mpsc::sync_channel(1);
+        hub.sessions.lock().unwrap().insert(
+            "worker-a".into(),
+            Session {
+                #[cfg(feature = "insights")]
+                stats: StatsLink::Unsupported,
+                inventory: Default::default(),
+                stream_epoch: Arc::new(()),
+                control: None,
+                tx,
+                waiting: true,
+            },
+        );
+        let id = "c-ff000000000000000000000000000000";
+        thread::scope(|s| {
+            s.spawn(move || {
+                let job=rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                job.reply.send(Ok(json!({"host":"worker-b","id":id,"state":"deleted","unit_removed":true,"disk_removed":true}))).unwrap();
+            });
+            assert_eq!(
+                hub.send("worker-a", &["delete", id]),
+                Err(missing("worker-a"))
+            );
+        });
+    }
+
+    #[test]
+    fn delete_refusals_require_a_correlated_generation_failure() {
+        let stale = json!({"error":"stale Cell generation"});
+        assert_eq!(
+            agent_reply(4, 4, "delete", stale.clone()).unwrap(),
+            Err(stale.clone())
+        );
+        assert!(agent_reply(4, 3, "delete", stale).is_err());
+        for error in [
+            json!({"error":"delete not sent"}),
+            json!({"error":"stale Cell generation","host":"other"}),
+        ] {
+            let e = agent_reply(4, 4, "delete", error).unwrap().unwrap_err();
+            assert!(!cells_controller::rejection::delete_refused(&e));
+        }
+    }
 
     #[test]
     fn advisory_inspect_skips_busy_workers_and_preserves_the_queue() {

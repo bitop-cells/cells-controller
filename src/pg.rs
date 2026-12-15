@@ -16,6 +16,8 @@ mod network;
 pub mod shared;
 #[cfg(feature = "previews")]
 pub use shared as previews;
+#[cfg(feature = "policy")]
+pub mod policy;
 pub mod project_network;
 pub mod projects;
 mod sandboxes;
@@ -145,24 +147,26 @@ impl Writer {
             return Err(io::Error::other("another controller holds the writer lock"));
         }
         Ledger::initialize(dir)?;
+        #[cfg(not(feature = "policy"))]
+        refuse_active_policy(&mut db)?;
         let dir = dir.to_owned();
         Ok(Self(
             std::sync::Mutex::new(db),
             tasks::Readers::new(move || connect(&dir)),
         ))
     }
-    /// Reuse the authenticated session. Release the guard before worker I/O.
-    /// claim() still repeats the quota test under its transaction lock.
-    pub fn quota_full(&self, actor: &str, quota: u16) -> io::Result<bool> {
+    /// Advisory reads and final admission share the same quota calculation.
+    /// No database guard survives the worker exchange.
+    pub fn runner_admission(&self, actor: &str, quota: u16) -> io::Result<Admission> {
         let mut db = self
             .0
             .try_lock()
             .map_err(|_| io::Error::other("ledger busy"))?;
-        let row = db.query_one(COUNT_ACTIVE, &[&actor]).map_err(db_error)?;
-        if !row.get::<_, bool>(1) {
-            return Err(io::Error::other("writer unavailable"));
-        }
-        Ok(row.get::<_, i64>(0) >= i64::from(quota))
+        admission(&mut *db, actor, quota).map_err(|_| io::Error::other("quota unavailable"))
+    }
+
+    pub fn quota_full(&self, actor: &str, quota: u16) -> io::Result<bool> {
+        Ok(self.runner_admission(actor, quota)?.blocked())
     }
     /// Guest chunks are frequent. Resolve ownership and record the same
     /// claim/finish transitions on the existing writer connection. Never
@@ -264,6 +268,39 @@ impl Writer {
         );
     }
 }
+// A standard build must not silently lift an administrator's restrictions.
+// Older installations have no policy table, and need no schema update.
+#[cfg(any(not(feature = "policy"), test))]
+fn refuse_active_policy(db: &mut Client) -> io::Result<()> {
+    let installed: bool = db
+        .query_one(
+            "SELECT to_regclass('runner_policy_events') IS NOT NULL",
+            &[],
+        )
+        .map_err(db_error)?
+        .get(0);
+    if !installed {
+        return Ok(());
+    }
+    let active: bool = db.query_one(
+        "SELECT EXISTS(SELECT FROM (SELECT DISTINCT ON (runner) quota,maximum,paused
+         FROM runner_policy_events ORDER BY runner, revision DESC) p WHERE paused OR quota<>maximum)",&[]
+    ).map_err(db_error)?.get(0);
+    if active {
+        return Err(io::Error::other(
+            "restore active runner limits before disabling policy support",
+        ));
+    }
+    Ok(())
+}
+fn initialize_schema(db: &mut Client) -> io::Result<()> {
+    db.batch_execute(include_str!("ledger.sql"))
+        .map_err(db_error)?;
+    #[cfg(feature = "policy")]
+    db.batch_execute(include_str!("pg/policy.sql"))
+        .map_err(db_error)?;
+    Ok(())
+}
 pub struct Ledger(Client);
 impl Ledger {
     pub fn open(dir: &Path) -> io::Result<Self> {
@@ -273,10 +310,7 @@ impl Ledger {
         Ok(Self(c))
     }
     pub fn initialize(dir: &Path) -> io::Result<()> {
-        Self::open(dir)?
-            .0
-            .batch_execute(include_str!("ledger.sql"))
-            .map_err(db_error)
+        initialize_schema(&mut Self::open(dir)?.0)
     }
     fn lookup(&mut self, sql: &str, value: &str) -> io::Result<Option<String>> {
         Ok(self
@@ -314,7 +348,16 @@ impl Ledger {
         Ok(())
     }
     pub fn observe(&mut self, host: &str, items: &[(String, String)]) -> io::Result<()> {
-        let mut tx = self.0.transaction().map_err(db_error)?;
+        let mut tx = self
+            .0
+            .build_transaction()
+            .isolation_level(postgres::IsolationLevel::ReadCommitted)
+            .start()
+            .map_err(db_error)?;
+        // Keep the inventory release and the count on a confirmed quota
+        // change in one order, including a reconciliation with zero rows.
+        tx.query_one("SELECT pg_advisory_xact_lock(438496305003)", &[])
+            .map_err(db_error)?;
         tx.execute("DELETE FROM assignments WHERE host=$1", &[&host])
             .map_err(db_error)?;
         for (name, id) in items {
@@ -325,15 +368,15 @@ impl Ledger {
             .map_err(db_error)?;
         }
         // Inventory can drop a missing assignment, but a missing row does
-        // not prove both disk and unit removal after an uncertain member
+        // not prove both disk and unit removal after an uncertain
         // deletion. Preserve that charge even across a feature downgrade.
         tx.execute(
             "UPDATE ownership o SET released_at=clock_timestamp()
              WHERE o.host=$1 AND o.cell_id IS NOT NULL AND o.released_at IS NULL
                AND NOT EXISTS (SELECT FROM assignments a WHERE a.id=o.cell_id)
                AND NOT EXISTS (SELECT FROM operations p
-                   WHERE p.verb='member-delete' AND p.state<>'ok'
-                     AND p.cell_id=o.cell_id AND p.host=o.host)",
+                   WHERE p.verb IN ('member-delete','delete') AND p.state<>'ok'
+                     AND p.cell_id=o.cell_id AND (p.host=o.host OR p.host IS NULL))",
             &[&host],
         )
         .map_err(db_error)?;
@@ -352,23 +395,43 @@ pub struct CellAccess {
     pub project: bool,
 }
 const ACCESS: &str = concat!(
-    "SELECT EXISTS(SELECT FROM ownership WHERE actor=$1 AND cell_id=$2 AND released_at IS NULL),
+    "SELECT EXISTS(SELECT FROM ownership o JOIN assignments a ON o.cell_id=a.id AND o.host=a.host
+         WHERE o.actor=$1 AND o.cell_id=$2 AND o.released_at IS NULL),
      NOT EXISTS(SELECT FROM assignments WHERE id=$2) OR ",
     restricted_launch!("$2"),
     ", NOT EXISTS(SELECT FROM assignments WHERE id=$2) OR ",
-    project_launch!("$2")
+    project_launch!("$2"),
+    ", (SELECT host FROM assignments WHERE id=$2)"
 );
 fn cell_access(
     db: &mut impl postgres::GenericClient,
     actor: &str,
     cell: &str,
 ) -> io::Result<CellAccess> {
+    bound_access(db, actor, cell).map(|(access, _)| access)
+}
+fn bound_access(
+    db: &mut impl postgres::GenericClient,
+    actor: &str,
+    cell: &str,
+) -> io::Result<(CellAccess, Option<String>)> {
     let row = db.query_one(ACCESS, &[&actor, &cell]).map_err(db_error)?;
-    Ok(CellAccess {
-        owns: row.get(0),
-        restricted: row.get(1),
-        project: row.get(2),
-    })
+    Ok((
+        CellAccess {
+            owns: row.get(0),
+            restricted: row.get(1),
+            project: row.get(2),
+        },
+        row.get(3),
+    ))
+}
+/// The caller must restrict the subsequent dispatch to this same assignment.
+pub fn access_target(
+    dir: &Path,
+    actor: &str,
+    cell: &str,
+) -> io::Result<(CellAccess, Option<String>)> {
+    bound_access(&mut connect(dir)?, actor, cell)
 }
 /// One read in place of the former ownership check. No worker call.
 pub fn access(dir: &Path, actor: &str, cell: &str) -> io::Result<CellAccess> {
@@ -383,6 +446,36 @@ macro_rules! active_ownership {
         "released_at IS NULL"
     };
 }
+pub struct Admission {
+    pub quota: u16,
+    pub used: i64,
+    pub paused: bool,
+}
+impl Admission {
+    fn blocked(&self) -> bool {
+        self.paused || self.used >= i64::from(self.quota)
+    }
+}
+#[cfg(feature = "policy")]
+use policy::admission;
+
+#[cfg(not(feature = "policy"))]
+fn admission(
+    db: &mut impl postgres::GenericClient,
+    actor: &str,
+    quota: u16,
+) -> Result<Admission, tasks::Error> {
+    let row = db.query_one(COUNT_ACTIVE, &[&actor])?;
+    if !row.try_get::<_, bool>(1)? {
+        return Err(tasks::Error::Unavailable);
+    }
+    Ok(Admission {
+        quota,
+        used: row.try_get(0)?,
+        paused: false,
+    })
+}
+#[cfg(not(feature = "policy"))]
 const COUNT_ACTIVE: &str = concat!(
     "SELECT count(*),NOT pg_is_in_recovery() FROM ownership WHERE actor=$1 AND ",
     active_ownership!()
@@ -407,7 +500,11 @@ fn claim(
     let failure =
         |_: postgres::Error| json!({"error":"unable to record intent","request_id":token});
     let (network, name) = (launch.map(|l| l.network), launch.map(|l| l.name));
-    let mut tx = db.transaction().map_err(failure)?;
+    let mut tx = db
+        .build_transaction()
+        .isolation_level(postgres::IsolationLevel::ReadCommitted)
+        .start()
+        .map_err(failure)?;
     // An AFTER INSERT trigger takes this lock too late to order the
     // generated sequence against a concurrent member lifecycle intent.
     // Both paths must acquire it before assigning either sequence.
@@ -421,14 +518,17 @@ fn claim(
     }
     if actor != "operator" && matches!(verb, "create" | "run") {
         // The audit trigger holds a transaction lock through this count and insert.
-        let used = tx
-            .query_one(COUNT_ACTIVE, &[&actor])
-            .map_err(failure)?
-            .get::<_, i64>(0);
-        if used >= i64::from(quota) {
+        let cap = admission(&mut tx, actor, quota)
+            .map_err(|_| json!({"error":"quota unavailable","request_id":token}))?;
+        if cap.blocked() {
             tx.execute("UPDATE operations SET state='unconfirmed',finished_at=clock_timestamp() WHERE request_id=$1",&[&token]).map_err(failure)?;
             tx.commit().map_err(failure)?;
-            return Err(json!({"error":"quota exceeded","request_id":token}));
+            let reason = if cap.paused {
+                "launches paused"
+            } else {
+                "quota exceeded"
+            };
+            return Err(json!({"error":reason,"request_id":token}));
         }
         tx.execute(
             "INSERT INTO ownership(request_id,actor) VALUES ($1,$2)",
@@ -604,9 +704,19 @@ pub fn operate(
         cid,
         launch,
     )?;
+    // A local routing error cannot have removed the Cell. Once transport
+    // starts only a definitive refusal can establish that fact.
+    let attempted = std::sync::atomic::AtomicBool::new(false);
+    let send = |host: &str, command: &[&str]| {
+        if command.first() == Some(&"delete") {
+            attempted.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        (router.send)(host, command)
+    };
     let mut result = match crate::sites::select(command, router.hosts, explicit, sites) {
         Ok((forward, hosts)) => crate::router::Router {
             hosts: &hosts,
+            send: &send,
             ..*router
         }
         .execute(&forward, explicit),
@@ -615,6 +725,11 @@ pub fn operate(
     let release = principal.0 != "operator"
         && matches!(verb, "run" | "create")
         && result.as_ref().is_err_and(crate::rejection::no_allocation);
+    let refused = verb == "delete"
+        && result.as_ref().is_err_and(|e| {
+            !attempted.load(std::sync::atomic::Ordering::Relaxed)
+                || crate::rejection::delete_refused(e)
+        });
     let reply = match &mut result {
         Ok(v) | Err(v) => v,
     };
@@ -631,6 +746,10 @@ pub fn operate(
     if reply.is_object() {
         reply["request_id"] = json!(token)
     }
+    if refused {
+        finish_refused_delete(&mut db, token)?;
+        return result;
+    }
     let status = if result.is_ok() { "ok" } else { "unconfirmed" };
     finish(
         &mut db,
@@ -642,6 +761,19 @@ pub fn operate(
         None,
     )?;
     result
+}
+
+// Keep the intent and the spent request ID. This operation did not run,
+// so it cannot change boot history or block a later inventory expiry.
+fn finish_refused_delete(db: &mut Client, token: &str) -> Result<(), Value> {
+    match db.execute(
+        "UPDATE operations SET verb='delete-refused',state='unconfirmed',
+         finished_at=clock_timestamp() WHERE request_id=$1 AND verb='delete' AND state='dispatched'",
+        &[&token]
+    ){
+        Ok(1)=>Ok(()),
+        _=>Err(json!({"error":"outcome unconfirmed","request_id":token}))
+    }
 }
 
 // Commit the terminal operation summary and any refused allocation together.
@@ -729,7 +861,7 @@ mod tests {
             .dbname("postgres")
             .connect(postgres::NoTls)
             .unwrap();
-        db.batch_execute(include_str!("ledger.sql")).unwrap();
+        initialize_schema(&mut db).unwrap();
         // An RC5 operation remains in history but cannot acquire a receipt
         // by upgrading the schema. RC5 statements still work after upgrade.
         db.batch_execute(
@@ -738,8 +870,8 @@ mod tests {
             VALUES(repeat('0',32),'put','alice','worker','c-'||repeat('1',32),'ok')",
         )
         .unwrap();
-        db.batch_execute(include_str!("ledger.sql")).unwrap();
-        db.batch_execute(include_str!("ledger.sql")).unwrap();
+        initialize_schema(&mut db).unwrap();
+        initialize_schema(&mut db).unwrap();
         assert_eq!(db.execute("UPDATE operations SET state='ok' WHERE request_id=repeat('0',32) AND put_digest IS NULL",&[]).unwrap(),1);
         let actor = "alice";
         let rejected = "1".repeat(32);
@@ -939,5 +1071,7 @@ mod tests {
         sandboxes::history::test_history(&writer);
         #[cfg(feature = "lifecycle")]
         lifecycle::test_actions(&writer, &mut ledger);
+        #[cfg(feature = "policy")]
+        policy::test_policies(&writer, &mut ledger, dir);
     }
 }

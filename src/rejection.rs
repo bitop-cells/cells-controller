@@ -36,6 +36,16 @@ pub fn no_allocation(error: &Value) -> bool {
     )
 }
 
+/// Only these exact, single-field errors prove that deletion did not
+/// begin. The controller reserves the second for local dispatch failure.
+pub fn delete_refused(error: &Value) -> bool {
+    error.as_object().is_some_and(|o| o.len() == 1)
+        && matches!(
+            error["error"].as_str(),
+            Some("stale Cell generation" | "delete not sent")
+        )
+}
+
 pub fn precondition(error: &Value) -> bool {
     no_allocation(error)
         || (error.get("host").is_none()

@@ -40,7 +40,8 @@ BEGIN
  IF NEW.state='ok' AND NEW.verb IN ('create','run') THEN
    UPDATE ownership SET cell_id=NEW.cell_id,host=NEW.host WHERE request_id=NEW.request_id;
  ELSIF NEW.state='ok' AND NEW.verb='delete' THEN
-   UPDATE ownership SET released_at=clock_timestamp() WHERE cell_id=NEW.cell_id AND released_at IS NULL;
+   UPDATE ownership SET released_at=clock_timestamp()
+    WHERE cell_id=NEW.cell_id AND host=NEW.host AND released_at IS NULL;
  END IF;
  RETURN NEW;
 END $$;
