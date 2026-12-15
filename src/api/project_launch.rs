@@ -392,6 +392,10 @@ mod tests {
             volume: None,
             #[cfg(feature = "containers")]
             container: Default::default(),
+            #[cfg(feature = "long-services")]
+            reconciler: Default::default(),
+            #[cfg(feature = "long-services")]
+            ingress_gateway: Default::default(),
         };
         let (obj, spec) = request(json!({}));
         let decide = |a: &Account, admin, spec: &Launch| {

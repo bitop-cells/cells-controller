@@ -5,8 +5,7 @@
 
 use super::*;
 use cells_core::storage_catalog::{
-    AttachVolume, CreateCache, CreateSnapshot, CreateVolume, DEFAULT_OWNER_QUOTA_GIB,
-    ReclaimOrphan, RecordOrphanDisk, UpsertStoragePool, slug, volume_id,
+    AttachVolume, CreateCache, ReclaimOrphan, RecordOrphanDisk, UpsertStoragePool, slug, volume_id,
 };
 
 pub(super) const ADMIN_PREFIX: &str = "/v1/admin/storage";
@@ -176,24 +175,7 @@ fn serve_admin(
                 Ok(id) => id,
                 Err(ans) => return ans,
             };
-            let Some(req) = CreateVolume::parse(bytes) else {
-                return bad();
-            };
-            let owner = req.owner.as_deref().unwrap_or(actor);
-            let writer = match require_writer(hub) {
-                Ok(w) => w,
-                Err(ans) => return ans,
-            };
-            match writer.create_volume(
-                &req,
-                owner,
-                DEFAULT_OWNER_QUOTA_GIB,
-                actor,
-                Some(request_id),
-            ) {
-                Ok(volume) => reply(200, json!({"volume": volume})),
-                Err(err) => map_err(err),
-            }
+            storage_dataplane::create_volume(hub, actor, None, request_id, bytes)
         }
         ("GET", ["volumes", id]) => {
             if !volume_id(id) {
@@ -212,21 +194,14 @@ fn serve_admin(
             }
         }
         ("DELETE", ["volumes", id]) => {
-            if !volume_id(id) || !bytes.is_empty() {
+            if !volume_id(id) {
                 return bad();
             }
             let request_id = match require_key(key) {
                 Ok(id) => id,
                 Err(ans) => return ans,
             };
-            let writer = match require_writer(hub) {
-                Ok(w) => w,
-                Err(ans) => return ans,
-            };
-            match writer.delete_volume(id, None, actor, Some(request_id)) {
-                Ok(volume) => reply(200, json!({"volume": volume})),
-                Err(err) => map_err(err),
-            }
+            storage_dataplane::delete_volume(hub, actor, None, id, request_id, bytes)
         }
         ("POST", ["volumes", id, "attach"]) => {
             if !volume_id(id) {
@@ -290,18 +265,7 @@ fn serve_admin(
                 Ok(id) => id,
                 Err(ans) => return ans,
             };
-            let Some(req) = CreateSnapshot::parse(bytes) else {
-                return bad();
-            };
-            let owner = req.owner.as_deref().unwrap_or(actor);
-            let writer = match require_writer(hub) {
-                Ok(w) => w,
-                Err(ans) => return ans,
-            };
-            match writer.create_snapshot(&req, owner, None, actor, Some(request_id)) {
-                Ok(snapshot) => reply(200, json!({"snapshot": snapshot})),
-                Err(err) => map_err(err),
-            }
+            storage_dataplane::create_snapshot(hub, actor, None, request_id, bytes)
         }
         ("GET", ["snapshots", id]) => {
             if !slug(id) {
@@ -320,21 +284,24 @@ fn serve_admin(
             }
         }
         ("DELETE", ["snapshots", id]) => {
-            if !slug(id) || !bytes.is_empty() {
+            if !slug(id) {
                 return bad();
             }
             let request_id = match require_key(key) {
                 Ok(id) => id,
                 Err(ans) => return ans,
             };
-            let writer = match require_writer(hub) {
-                Ok(w) => w,
+            storage_dataplane::delete_snapshot(hub, actor, None, id, request_id, bytes)
+        }
+        ("POST", ["snapshots", id, "restore"]) => {
+            if !slug(id) {
+                return bad();
+            }
+            let request_id = match require_key(key) {
+                Ok(id) => id,
                 Err(ans) => return ans,
             };
-            match writer.delete_snapshot(id, None, actor, Some(request_id)) {
-                Ok(snapshot) => reply(200, json!({"snapshot": snapshot})),
-                Err(err) => map_err(err),
-            }
+            storage_dataplane::restore_snapshot(hub, actor, None, id, request_id, bytes)
         }
         ("GET", ["caches"]) => {
             if let Err(ans) = require_get(key, bytes) {
@@ -430,6 +397,12 @@ fn serve_admin(
                 Err(err) => map_err(err),
             }
         }
+        ("POST", ["orphans", "scan"]) => {
+            if let Err(ans) = require_key(key) {
+                return ans;
+            }
+            storage_dataplane::scan_orphans(hub, actor, bytes)
+        }
         ("POST", ["orphans", id, "reclaim"]) => {
             if !slug(id) {
                 return bad();
@@ -446,14 +419,7 @@ fn serve_admin(
                 };
                 parsed
             };
-            let writer = match require_writer(hub) {
-                Ok(w) => w,
-                Err(ans) => return ans,
-            };
-            match writer.reclaim_orphan_disk(id, &req, actor, Some(request_id)) {
-                Ok(orphan) => reply(200, json!({"orphan": orphan})),
-                Err(err) => map_err(err),
-            }
+            storage_dataplane::reclaim_orphan(hub, actor, id, request_id, &req)
         }
         (
             _,
@@ -464,9 +430,11 @@ fn serve_admin(
             | ["volumes", _, "attach" | "detach"]
             | ["snapshots"]
             | ["snapshots", _]
+            | ["snapshots", _, "restore"]
             | ["caches"]
             | ["caches", _]
             | ["orphans"]
+            | ["orphans", "scan"]
             | ["orphans", _, "reclaim"],
         ) => denied(),
         _ => error(404, "unknown route"),
@@ -539,33 +507,7 @@ fn serve_member(
                 Ok(id) => id,
                 Err(ans) => return ans,
             };
-            let Some(req) = CreateVolume::parse(bytes) else {
-                return error(
-                    400,
-                    "Invalid volume request. Provide a valid name, storage pool ID, and size (1-16384 GiB).",
-                );
-            };
-            if req.owner.as_deref().is_some_and(|owner| owner != actor) {
-                return denied();
-            }
-            let writer = match require_writer(hub) {
-                Ok(w) => w,
-                Err(ans) => return ans,
-            };
-            match writer.create_volume(
-                &req,
-                actor,
-                DEFAULT_OWNER_QUOTA_GIB,
-                actor,
-                Some(request_id),
-            ) {
-                Ok(volume) => reply(200, json!({"volume": volume})),
-                Err(pg::tasks::Error::Unknown) => error(
-                    404,
-                    "Storage pool not found. Ask an administrator to register an active storage pool first.",
-                ),
-                Err(err) => map_err(err),
-            }
+            storage_dataplane::create_volume(hub, actor, Some(actor), request_id, bytes)
         }
         ("GET", ["volumes", id]) => {
             if !volume_id(id) {
@@ -584,21 +526,14 @@ fn serve_member(
             }
         }
         ("DELETE", ["volumes", id]) => {
-            if !volume_id(id) || !bytes.is_empty() {
+            if !volume_id(id) {
                 return bad();
             }
             let request_id = match require_key(key) {
                 Ok(id) => id,
                 Err(ans) => return ans,
             };
-            let writer = match require_writer(hub) {
-                Ok(w) => w,
-                Err(ans) => return ans,
-            };
-            match writer.delete_volume(id, Some(actor), actor, Some(request_id)) {
-                Ok(volume) => reply(200, json!({"volume": volume})),
-                Err(err) => map_err(err),
-            }
+            storage_dataplane::delete_volume(hub, actor, Some(actor), id, request_id, bytes)
         }
         ("POST", ["volumes", id, "attach"]) => {
             if !volume_id(id) {
@@ -662,20 +597,7 @@ fn serve_member(
                 Ok(id) => id,
                 Err(ans) => return ans,
             };
-            let Some(req) = CreateSnapshot::parse(bytes) else {
-                return bad();
-            };
-            if req.owner.as_deref().is_some_and(|owner| owner != actor) {
-                return denied();
-            }
-            let writer = match require_writer(hub) {
-                Ok(w) => w,
-                Err(ans) => return ans,
-            };
-            match writer.create_snapshot(&req, actor, Some(actor), actor, Some(request_id)) {
-                Ok(snapshot) => reply(200, json!({"snapshot": snapshot})),
-                Err(err) => map_err(err),
-            }
+            storage_dataplane::create_snapshot(hub, actor, Some(actor), request_id, bytes)
         }
         ("GET", ["snapshots", id]) => {
             if !slug(id) {
@@ -694,21 +616,24 @@ fn serve_member(
             }
         }
         ("DELETE", ["snapshots", id]) => {
-            if !slug(id) || !bytes.is_empty() {
+            if !slug(id) {
                 return bad();
             }
             let request_id = match require_key(key) {
                 Ok(id) => id,
                 Err(ans) => return ans,
             };
-            let writer = match require_writer(hub) {
-                Ok(w) => w,
+            storage_dataplane::delete_snapshot(hub, actor, Some(actor), id, request_id, bytes)
+        }
+        ("POST", ["snapshots", id, "restore"]) => {
+            if !slug(id) {
+                return bad();
+            }
+            let request_id = match require_key(key) {
+                Ok(id) => id,
                 Err(ans) => return ans,
             };
-            match writer.delete_snapshot(id, Some(actor), actor, Some(request_id)) {
-                Ok(snapshot) => reply(200, json!({"snapshot": snapshot})),
-                Err(err) => map_err(err),
-            }
+            storage_dataplane::restore_snapshot(hub, actor, Some(actor), id, request_id, bytes)
         }
         ("GET", ["caches"]) => {
             if let Err(ans) = require_get(key, bytes) {
@@ -785,6 +710,7 @@ fn serve_member(
             | ["volumes", _, "attach" | "detach"]
             | ["snapshots"]
             | ["snapshots", _]
+            | ["snapshots", _, "restore"]
             | ["caches"]
             | ["caches", _],
         ) => denied(),

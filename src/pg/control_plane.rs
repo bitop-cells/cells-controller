@@ -11,6 +11,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 type Result<T> = std::result::Result<T, Error>;
 
+/// Resolved PostgreSQL dynamic agent identity with its owner and policy records.
+pub struct DynamicAgentIdentity {
+    pub agent: AgentRecord,
+    pub owner: UserRecord,
+    pub owner_policy: Option<PlatformPolicy>,
+    pub agent_policy: Option<PlatformPolicy>,
+}
+
 const ADVISORY_LOCK_KEY: i64 = 438_496_305_003;
 
 fn now_secs() -> Result<i64> {
@@ -455,6 +463,48 @@ fn upsert_pool_tx(
     pool_from_row(&row)
 }
 
+fn verify_bundle_target_tx(
+    tx: &mut Transaction<'_>,
+    agent_id: &str,
+    owner_scope: Option<&str>,
+) -> Result<AgentRecord> {
+    let Some(agent_row) = tx.query_opt("SELECT * FROM cp_agents WHERE id = $1", &[&agent_id])?
+    else {
+        return Err(Error::Unknown);
+    };
+    let agent = agent_from_row(&agent_row)?;
+    if let Some(owner) = owner_scope
+        && agent.owner_user_id != owner
+    {
+        return Err(Error::Denied);
+    }
+    if !agent.enabled {
+        return Err(Error::Conflict);
+    }
+    let Some(user_row) = tx.query_opt(
+        "SELECT * FROM cp_users WHERE id = $1",
+        &[&agent.owner_user_id],
+    )?
+    else {
+        return Err(Error::Conflict);
+    };
+    let user = user_from_row(&user_row)?;
+    if !user.enabled {
+        return Err(Error::Conflict);
+    }
+    if owner_scope.is_some() {
+        let policy_id = user.policy_id.as_deref().ok_or(Error::Conflict)?;
+        let policy_row = tx
+            .query_opt("SELECT * FROM cp_policies WHERE id = $1", &[&policy_id])?
+            .ok_or(Error::Conflict)?;
+        let policy = policy_from_row(&policy_row)?;
+        if check_agent_ceiling(&policy, &agent).is_err() {
+            return Err(Error::Conflict);
+        }
+    }
+    Ok(agent)
+}
+
 impl Writer {
     fn cp_tx<T>(&self, f: impl FnOnce(&mut Transaction<'_>, i64) -> Result<T>) -> Result<T> {
         let mut db = self.0.lock().map_err(|_| Error::Unavailable)?;
@@ -622,6 +672,111 @@ impl Writer {
                 record_audit(tx, actor, "delete", "agent", id, "deleted agent", ts)?;
             }
             Ok(n > 0)
+        })
+    }
+
+    /// Resolves a dynamic agent by pinned SHA-256 certificate fingerprint
+    /// together with its owner user and effective policy records in one
+    /// consistent transaction (RC86).
+    pub fn find_agent_by_fingerprint(
+        &self,
+        cert_fingerprint: &str,
+    ) -> Result<Option<DynamicAgentIdentity>> {
+        if cert_fingerprint.len() != 64
+            || !cert_fingerprint
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(Error::Invalid);
+        }
+        self.cp_tx(|tx, _| {
+            let Some(agent_row) = tx.query_opt(
+                "SELECT * FROM cp_agents WHERE cert_fingerprint = $1",
+                &[&cert_fingerprint],
+            )?
+            else {
+                return Ok(None);
+            };
+            let agent = agent_from_row(&agent_row)?;
+            let Some(user_row) = tx.query_opt(
+                "SELECT * FROM cp_users WHERE id = $1",
+                &[&agent.owner_user_id],
+            )?
+            else {
+                return Ok(None);
+            };
+            let owner = user_from_row(&user_row)?;
+            let owner_policy = match owner.policy_id.as_deref() {
+                Some(pid) => tx
+                    .query_opt("SELECT * FROM cp_policies WHERE id = $1", &[&pid])?
+                    .as_ref()
+                    .map(policy_from_row)
+                    .transpose()?,
+                None => None,
+            };
+            let agent_policy = match agent.policy_id.as_deref() {
+                Some(pid) => tx
+                    .query_opt("SELECT * FROM cp_policies WHERE id = $1", &[&pid])?
+                    .as_ref()
+                    .map(policy_from_row)
+                    .transpose()?,
+                None => None,
+            };
+            Ok(Some(DynamicAgentIdentity {
+                agent,
+                owner,
+                owner_policy,
+                agent_policy,
+            }))
+        })
+    }
+
+    /// Preflights whether `agent_id` is eligible to mint a fresh credential
+    /// bundle under optional member `owner_scope` (RC86).
+    pub fn check_agent_bundle_target(
+        &self,
+        agent_id: &str,
+        owner_scope: Option<&str>,
+    ) -> Result<AgentRecord> {
+        self.cp_tx(|tx, _| verify_bundle_target_tx(tx, agent_id, owner_scope))
+    }
+
+    /// Persists a freshly minted SHA-256 `cert_fingerprint` onto `cp_agents`
+    /// and appends an immutable `cp_audit_events` record atomically (RC86).
+    pub fn record_agent_cert_bundle(
+        &self,
+        actor: &str,
+        agent_id: &str,
+        owner_scope: Option<&str>,
+        cert_fingerprint: &str,
+    ) -> Result<AgentRecord> {
+        if cert_fingerprint.len() != 64
+            || !cert_fingerprint
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(Error::Invalid);
+        }
+        self.cp_tx(|tx, ts| {
+            let _ = verify_bundle_target_tx(tx, agent_id, owner_scope)?;
+            let row = tx.query_one(
+                "UPDATE cp_agents
+                 SET cert_fingerprint = $1, updated_at = $2
+                 WHERE id = $3
+                 RETURNING *",
+                &[&cert_fingerprint, &ts, &agent_id],
+            )?;
+            let updated = agent_from_row(&row)?;
+            record_audit(
+                tx,
+                actor,
+                "upsert",
+                "agent",
+                agent_id,
+                &format!("minted credential bundle principal=api-{agent_id} fp={cert_fingerprint}"),
+                ts,
+            )?;
+            Ok(updated)
         })
     }
 
@@ -868,13 +1023,35 @@ pub(crate) mod tests {
             Err(Error::Conflict)
         ));
 
-        // Member cannot delete another user's agent.
+        // Bundle target verification, fingerprint pinning, lookup, and revocation (RC86).
+        let fp = "c".repeat(64);
+        assert!(matches!(
+            writer.check_agent_bundle_target("alice-ci", Some("bob")),
+            Err(Error::Denied)
+        ));
+        writer
+            .check_agent_bundle_target("alice-ci", Some("alice"))
+            .unwrap();
+        let minted = writer
+            .record_agent_cert_bundle("alice", "alice-ci", Some("alice"), &fp)
+            .unwrap();
+        assert_eq!(minted.cert_fingerprint.as_deref(), Some(fp.as_str()));
+        let found = writer
+            .find_agent_by_fingerprint(&fp)
+            .unwrap()
+            .expect("agent lookup by pinned fingerprint");
+        assert_eq!(found.agent.id, "alice-ci");
+        assert_eq!(found.owner.id, "alice");
+        assert_eq!(found.owner_policy.unwrap().id, "dev-standard");
+
+        // Member cannot delete another user's agent; deleting immediately revokes fingerprint lookup.
         assert!(!writer.delete_agent("bob", "alice-ci", Some("bob")).unwrap());
         assert!(
             writer
                 .delete_agent("alice", "alice-ci", Some("alice"))
                 .unwrap()
         );
+        assert!(writer.find_agent_by_fingerprint(&fp).unwrap().is_none());
 
         // Effective policy lookup works for enabled users.
         assert_eq!(

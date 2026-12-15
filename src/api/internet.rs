@@ -360,6 +360,10 @@ mod tests {
             volume: None,
             #[cfg(feature = "containers")]
             container: Default::default(),
+            #[cfg(feature = "long-services")]
+            reconciler: Default::default(),
+            #[cfg(feature = "long-services")]
+            ingress_gateway: Default::default(),
         };
         let name = "sandbox-0123456789ab";
         let (obj, spec) = request(json!({}));

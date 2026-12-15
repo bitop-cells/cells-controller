@@ -140,6 +140,18 @@ fn serve_admin(
         return denied();
     }
 
+    if path == egress_sync::ADMIN_EGRESS_SYNC {
+        return match method {
+            "POST" => {
+                if !check_optional_key(key) || !bytes.is_empty() {
+                    return bad();
+                }
+                egress_sync::sync_egress_policies(hub, actor)
+            }
+            _ => denied(),
+        };
+    }
+
     if let Some(id) = single_segment(path, "/v1/admin/network/egress/") {
         if !valid_net_id(id) {
             return bad();

@@ -1,5 +1,7 @@
 //! Trial-only second protocol on the existing authenticated worker gateway.
 //! No guest may select an address, outside host, or arbitrary worker verb.
+#[cfg(feature = "long-services")]
+pub(crate) mod ingress;
 use super::*;
 use cells_controller::{
     pg::projects::Error,

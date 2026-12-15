@@ -6,6 +6,8 @@ mod api;
 mod gateway;
 #[cfg(feature = "pg")]
 mod observations;
+#[cfg(feature = "long-services")]
+mod reconciler;
 use cells_controller::router::Router;
 use cells_core::link::{self, Server};
 use serde_json::{Value, json};
@@ -194,6 +196,10 @@ struct Hub {
     sites: Option<cells_controller::sites::Sites>,
     #[cfg(feature = "pg")]
     writer: Option<cells_controller::pg::Writer>,
+    #[cfg(feature = "long-services")]
+    reconciler: reconciler::ReconcilerState,
+    #[cfg(feature = "long-services")]
+    ingress_gateway: gateway::ingress::GatewayState,
 }
 
 fn fail(msg: &str) -> io::Error {
@@ -324,6 +330,10 @@ impl Hub {
             writer: env::var_os("CELLS_PG_DIR")
                 .map(|path| cells_controller::pg::Writer::acquire(Path::new(&path)))
                 .transpose()?,
+            #[cfg(feature = "long-services")]
+            reconciler: Default::default(),
+            #[cfg(feature = "long-services")]
+            ingress_gateway: Default::default(),
             hosts,
             sessions: Mutex::new(HashMap::new()),
             #[cfg(feature = "pg")]
@@ -773,6 +783,13 @@ fn main() -> io::Result<()> {
             return Err(fail("API requires PG"));
         }
         api::start(listen("CELLS_API")?, hub.clone())?;
+    }
+    #[cfg(feature = "long-services")]
+    {
+        if hub.writer.is_some() {
+            reconciler::spawn(hub.clone())?;
+        }
+        gateway::ingress::spawn_if_configured(hub.clone())?;
     }
     if env::var_os("CELLS_GATEWAY").is_some() {
         let gateway = listen("CELLS_GATEWAY")?;

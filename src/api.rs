@@ -1,5 +1,7 @@
 //! Private HTTPS adapter. Roles come from pinned certificates, never headers.
 //! No endpoint accepts arbitrary argv. Each connection serves a single request.
+#[cfg(feature = "control-plane")]
+mod agent_certs;
 #[cfg(feature = "alerts")]
 mod alerts;
 #[cfg(feature = "budgets")]
@@ -11,10 +13,14 @@ mod connections;
 mod containers;
 #[cfg(feature = "control-plane")]
 mod control_plane;
+#[cfg(feature = "net-plane")]
+mod egress_sync;
 #[cfg(feature = "events")]
 mod events;
 #[cfg(feature = "handoff")]
 pub(crate) mod handoff;
+#[cfg(feature = "control-plane")]
+mod host_enroll;
 #[cfg(feature = "pinned-roster")]
 mod identities;
 #[cfg(feature = "insights")]
@@ -70,6 +76,8 @@ pub(crate) mod secrets;
 pub(crate) mod snapshots;
 #[cfg(feature = "storage-catalog")]
 mod storage_catalog;
+#[cfg(feature = "storage-catalog")]
+mod storage_dataplane;
 mod streams;
 #[cfg(feature = "suspend")]
 mod suspend;
@@ -1143,6 +1151,18 @@ where
                 &bytes,
             );
         }
+        #[cfg(feature = "control-plane")]
+        if host_enroll::route(head.uri.path()) {
+            return host_enroll::serve(
+                &hub,
+                &actor,
+                &roster,
+                head.method.as_str(),
+                head.uri.path(),
+                key,
+                &bytes,
+            );
+        }
         #[cfg(feature = "catalog")]
         if catalog::route(head.uri.path()) {
             return catalog::serve(
@@ -1413,25 +1433,48 @@ pub(super) fn start(listener: TcpListener, hub: Arc<Hub>) -> io::Result<()> {
                     };
                     let auth_hub = hub.clone();
                     let cert = cert.clone();
-                    let Ok(Ok(actor)) = tokio::task::spawn_blocking(move || {
-                        #[cfg(any(feature = "project-reader", feature = "handoff"))]
-                        {
-                            scoped::authenticate(&auth_hub, &auth_map, cert.as_ref())
-                        }
-                        #[cfg(not(any(feature = "project-reader", feature = "handoff")))]
-                        authenticate(&auth_hub, &auth_map, cert.as_ref())
+                    #[cfg(any(feature = "project-reader", feature = "handoff"))]
+                    let auth_result = tokio::task::spawn_blocking(move || {
+                        scoped::authenticate(&auth_hub, &auth_map, cert.as_ref())
                     })
-                    .await
-                    else {
+                    .await;
+                    #[cfg(not(any(feature = "project-reader", feature = "handoff")))]
+                    let auth_result = tokio::task::spawn_blocking(move || {
+                        match authenticate(&auth_hub, &auth_map, cert.as_ref()) {
+                            Ok(actor) => Ok((actor, auth_map.roster.clone())),
+                            Err(e) => {
+                                #[cfg(feature = "control-plane")]
+                                if let Some((agent_id, account)) =
+                                    agent_certs::authenticate_dynamic_agent(
+                                        &auth_hub,
+                                        &auth_map.roster,
+                                        cert.as_ref(),
+                                    )
+                                {
+                                    let mut dynamic_roster = (*auth_map.roster).clone();
+                                    dynamic_roster.insert(agent_id.clone(), account);
+                                    return Ok((agent_id, Arc::new(dynamic_roster)));
+                                }
+                                Err(e)
+                            }
+                        }
+                    })
+                    .await;
+                    let Ok(Ok(authenticated)) = auth_result else {
                         return;
                     };
                     #[cfg(any(feature = "project-reader", feature = "handoff"))]
                     let service = service_fn(move |req| {
-                        scoped::serve(hub.clone(), actor.clone(), map.clone(), req)
+                        scoped::serve(hub.clone(), authenticated.clone(), map.clone(), req)
                     });
                     #[cfg(not(any(feature = "project-reader", feature = "handoff")))]
-                    let service =
-                        service_fn(move |req| handle(hub.clone(), actor.clone(), map.clone(), req));
+                    let service = {
+                        let (actor, effective_roster) = authenticated;
+                        let _ = map;
+                        service_fn(move |req| {
+                            handle(hub.clone(), actor.clone(), effective_roster.clone(), req)
+                        })
+                    };
                     let connection = http1::Builder::new()
                         .keep_alive(false)
                         .max_headers(32)
@@ -1531,6 +1574,10 @@ pub(crate) mod tests {
             volume: None,
             #[cfg(feature = "containers")]
             container: Default::default(),
+            #[cfg(feature = "long-services")]
+            reconciler: Default::default(),
+            #[cfg(feature = "long-services")]
+            ingress_gateway: Default::default(),
         }
     }
 

@@ -80,28 +80,37 @@ pub(super) fn serve(
     _key: Option<&str>,
     bytes: &[u8],
 ) -> Answer {
-    let Some(writer) = hub.writer.as_ref() else {
-        return failed();
-    };
-
     if path.starts_with("/v1/admin/") {
         if !is_admin(roster, actor) {
             return denied();
         }
-        return serve_admin(writer, actor, method, path, bytes);
+        let Some(writer) = hub.writer.as_ref() else {
+            return failed();
+        };
+        return serve_admin(hub, writer, actor, method, path, bytes);
     }
 
     if path.starts_with("/v1/workspace/") {
         if !is_human(roster, actor) {
             return denied();
         }
-        return serve_workspace(writer, actor, method, path, bytes);
+        let Some(writer) = hub.writer.as_ref() else {
+            return failed();
+        };
+        return serve_workspace(hub, writer, actor, method, path, bytes);
     }
 
     error(404, "unknown route")
 }
 
-fn serve_admin(writer: &pg::Writer, actor: &str, method: &str, path: &str, bytes: &[u8]) -> Answer {
+fn serve_admin(
+    hub: &Hub,
+    writer: &pg::Writer,
+    actor: &str,
+    method: &str,
+    path: &str,
+    bytes: &[u8],
+) -> Answer {
     match (method, path) {
         ("GET", "/v1/admin/policies") => match writer.list_policies() {
             Ok(policies) => reply(200, json!({ "policies": policies })),
@@ -188,6 +197,13 @@ fn serve_admin(writer: &pg::Writer, actor: &str, method: &str, path: &str, bytes
                 Err(e) => map_pg_err(e),
             }
         }
+        ("POST", p) if p.starts_with("/v1/admin/agents/") && p.ends_with("/bundle") => {
+            let id = &p["/v1/admin/agents/".len()..p.len() - "/bundle".len()];
+            if !valid_id_segment(id) {
+                return bad();
+            }
+            agent_certs::handle_bundle(hub, writer, actor, id, None, bytes)
+        }
         ("DELETE", p) if p.starts_with("/v1/admin/agents/") => {
             let id = &p["/v1/admin/agents/".len()..];
             if !valid_id_segment(id) {
@@ -232,6 +248,7 @@ fn serve_admin(writer: &pg::Writer, actor: &str, method: &str, path: &str, bytes
 }
 
 fn serve_workspace(
+    hub: &Hub,
     writer: &pg::Writer,
     actor: &str,
     method: &str,
@@ -291,6 +308,13 @@ fn serve_workspace(
                 }
                 Err(e) => map_pg_err(e),
             }
+        }
+        ("POST", p) if p.starts_with("/v1/workspace/agents/") && p.ends_with("/bundle") => {
+            let id = &p["/v1/workspace/agents/".len()..p.len() - "/bundle".len()];
+            if !valid_id_segment(id) {
+                return bad();
+            }
+            agent_certs::handle_bundle(hub, writer, actor, id, Some(actor), bytes)
         }
         ("DELETE", p) if p.starts_with("/v1/workspace/agents/") => {
             let id = &p["/v1/workspace/agents/".len()..];

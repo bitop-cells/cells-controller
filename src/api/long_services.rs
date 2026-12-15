@@ -146,6 +146,35 @@ pub(super) fn serve(
         return error(404, "unknown route");
     };
 
+    if owner_scope.is_none() && path == "/v1/admin/services/reconciler-status" {
+        if method != "GET" {
+            return denied();
+        }
+        if key.is_some() || !bytes.is_empty() {
+            return bad();
+        }
+        return reply(200, json!(hub.reconciler.status_snapshot()));
+    }
+
+    if owner_scope.is_none() && path == "/v1/admin/ingress/gateway-config" {
+        if method != "GET" {
+            return denied();
+        }
+        if key.is_some() || !bytes.is_empty() {
+            return bad();
+        }
+        let (table, opts) = match gateway::ingress::refresh_from_hub(hub) {
+            Ok(compiled) => compiled,
+            Err(e) => return map_pg_error(e),
+        };
+        let payload = gateway::ingress::build_gateway_config_response(
+            &table,
+            &opts,
+            hub.ingress_gateway.listen_addr(),
+        );
+        return reply(200, json!(payload));
+    }
+
     let target = parse_target(path, base);
     match target {
         Target::Unknown => error(404, "unknown route"),
@@ -179,7 +208,10 @@ pub(super) fn serve(
                     return failed();
                 };
                 match writer.upsert_service(actor, owner_scope, &service) {
-                    Ok(saved) => reply(200, json!({"service": saved})),
+                    Ok(saved) => {
+                        let _ = gateway::ingress::refresh_from_hub(hub);
+                        reply(200, json!({"service": saved}))
+                    }
                     Err(e) => map_pg_error(e),
                 }
             }
@@ -217,7 +249,10 @@ pub(super) fn serve(
                     return failed();
                 };
                 match writer.upsert_service(actor, owner_scope, &service) {
-                    Ok(saved) => reply(200, json!({"service": saved})),
+                    Ok(saved) => {
+                        let _ = gateway::ingress::refresh_from_hub(hub);
+                        reply(200, json!({"service": saved}))
+                    }
                     Err(e) => map_pg_error(e),
                 }
             }
@@ -232,7 +267,10 @@ pub(super) fn serve(
                     return failed();
                 };
                 match writer.set_service_desired(actor, id, owner_scope, body.desired_running) {
-                    Ok(saved) => reply(200, json!({"service": saved})),
+                    Ok(saved) => {
+                        let _ = gateway::ingress::refresh_from_hub(hub);
+                        reply(200, json!({"service": saved}))
+                    }
                     Err(e) => map_pg_error(e),
                 }
             }
@@ -247,7 +285,10 @@ pub(super) fn serve(
                     return failed();
                 };
                 match writer.delete_service(actor, id, owner_scope) {
-                    Ok(()) => reply(200, json!({"deleted": id})),
+                    Ok(()) => {
+                        let _ = gateway::ingress::refresh_from_hub(hub);
+                        reply(200, json!({"deleted": id}))
+                    }
                     Err(e) => map_pg_error(e),
                 }
             }
@@ -282,7 +323,10 @@ pub(super) fn serve(
                     return failed();
                 };
                 match writer.upsert_ingress_route(actor, owner_scope, &ingress) {
-                    Ok(saved) => reply(200, json!({"ingress_route": saved})),
+                    Ok(saved) => {
+                        let _ = gateway::ingress::refresh_from_hub(hub);
+                        reply(200, json!({"ingress_route": saved}))
+                    }
                     Err(e) => map_pg_error(e),
                 }
             }
@@ -320,7 +364,10 @@ pub(super) fn serve(
                     return failed();
                 };
                 match writer.upsert_ingress_route(actor, owner_scope, &ingress) {
-                    Ok(saved) => reply(200, json!({"ingress_route": saved})),
+                    Ok(saved) => {
+                        let _ = gateway::ingress::refresh_from_hub(hub);
+                        reply(200, json!({"ingress_route": saved}))
+                    }
                     Err(e) => map_pg_error(e),
                 }
             }
@@ -335,7 +382,10 @@ pub(super) fn serve(
                     return failed();
                 };
                 match writer.delete_ingress_route(actor, id, owner_scope) {
-                    Ok(()) => reply(200, json!({"deleted": id})),
+                    Ok(()) => {
+                        let _ = gateway::ingress::refresh_from_hub(hub);
+                        reply(200, json!({"deleted": id}))
+                    }
                     Err(e) => map_pg_error(e),
                 }
             }
@@ -784,5 +834,137 @@ mod tests {
             .body(Full::new(Bytes::new()))
             .unwrap();
         assert_eq!(send("alice", with_query).await, 400);
+    }
+
+    #[tokio::test]
+    async fn reconciler_status_and_gateway_config_are_strictly_admin_only_and_readonly() {
+        let hub = isolated_hub();
+        let roster = sample_roster();
+        let key = "d".repeat(32);
+
+        // Non-admin actors strictly denied (403) on both admin endpoints.
+        for actor in [
+            "alice",
+            "bob",
+            "runner-one",
+            "sub-one",
+            "viewer-one",
+            "bad-mgr",
+            "ghost",
+        ] {
+            for path in [
+                "/v1/admin/services/reconciler-status",
+                "/v1/admin/ingress/gateway-config",
+            ] {
+                assert_eq!(
+                    serve(&hub, actor, &roster, "GET", path, None, b"")
+                        .status()
+                        .as_u16(),
+                    403,
+                    "actor={actor} {path}"
+                );
+            }
+        }
+
+        // Admin actors:
+        // - Non-GET methods denied (403)
+        // - Unexpected Idempotency-Key or body rejected (400)
+        // - GET /v1/admin/services/reconciler-status returns 200 JSON status snapshot
+        // - GET /v1/admin/ingress/gateway-config fails closed (503) without Postgres writer
+        for actor in ["operator", "admin-one"] {
+            for method in ["POST", "PUT", "PATCH", "DELETE"] {
+                assert_eq!(
+                    serve(
+                        &hub,
+                        actor,
+                        &roster,
+                        method,
+                        "/v1/admin/services/reconciler-status",
+                        Some(&key),
+                        b"{}"
+                    )
+                    .status()
+                    .as_u16(),
+                    403
+                );
+                assert_eq!(
+                    serve(
+                        &hub,
+                        actor,
+                        &roster,
+                        method,
+                        "/v1/admin/ingress/gateway-config",
+                        Some(&key),
+                        b"{}"
+                    )
+                    .status()
+                    .as_u16(),
+                    403
+                );
+            }
+
+            assert_eq!(
+                serve(
+                    &hub,
+                    actor,
+                    &roster,
+                    "GET",
+                    "/v1/admin/services/reconciler-status",
+                    Some(&key),
+                    b""
+                )
+                .status()
+                .as_u16(),
+                400
+            );
+            assert_eq!(
+                serve(
+                    &hub,
+                    actor,
+                    &roster,
+                    "GET",
+                    "/v1/admin/ingress/gateway-config",
+                    None,
+                    b"{}"
+                )
+                .status()
+                .as_u16(),
+                400
+            );
+
+            let status_resp = serve(
+                &hub,
+                actor,
+                &roster,
+                "GET",
+                "/v1/admin/services/reconciler-status",
+                None,
+                b"",
+            );
+            assert_eq!(status_resp.status().as_u16(), 200);
+            let body = status_resp.into_body().collect().await.unwrap().to_bytes();
+            let parsed: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(parsed["services_checked"], 0);
+            assert_eq!(parsed["healthy"], 0);
+            assert_eq!(parsed["unhealthy"], 0);
+            assert_eq!(parsed["crash_loop"], 0);
+            assert!(parsed["recent_decisions"].is_array());
+            assert!(parsed["last_tick_at"].is_null());
+
+            assert_eq!(
+                serve(
+                    &hub,
+                    actor,
+                    &roster,
+                    "GET",
+                    "/v1/admin/ingress/gateway-config",
+                    None,
+                    b""
+                )
+                .status()
+                .as_u16(),
+                503
+            );
+        }
     }
 }

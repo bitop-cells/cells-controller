@@ -15,6 +15,8 @@ pub mod control_plane;
 pub mod events;
 #[cfg(feature = "handoff")]
 pub mod handoff;
+#[cfg(feature = "control-plane")]
+pub mod host_enroll;
 #[cfg(feature = "lifecycle")]
 pub mod lifecycle;
 #[cfg(any(
@@ -556,6 +558,9 @@ fn initialize_schema(db: &mut Client) -> io::Result<()> {
         .map_err(db_error)?;
     #[cfg(feature = "control-plane")]
     db.batch_execute(include_str!("pg/control_plane.sql"))
+        .map_err(db_error)?;
+    #[cfg(feature = "control-plane")]
+    db.batch_execute(include_str!("pg/host_enroll.sql"))
         .map_err(db_error)?;
     #[cfg(feature = "catalog")]
     db.batch_execute(include_str!("pg/catalog.sql"))
@@ -1478,5 +1483,7 @@ mod tests {
         storage_catalog::test_storage_catalog(&writer);
         #[cfg(feature = "long-services")]
         long_services::test_long_services(&writer);
+        #[cfg(feature = "control-plane")]
+        host_enroll::tests::test_host_enroll(&writer);
     }
 }
