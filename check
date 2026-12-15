@@ -15,6 +15,7 @@ fi
 cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --quiet --all-features
+cargo test --locked --quiet --features insights --bin cells-controller
 cargo test --locked --quiet --features member --bin cells-controller
 python3 -B tests/test_roster.py
 python3 -B tests/test_bootstrap.py

@@ -15,6 +15,10 @@ const LAST_SECOND: u64 = 253_402_300_799;
 
 #[derive(Default)]
 pub(super) struct Inventory {
+    // A lifecycle change invalidates the old generation immediately.
+    // Ordinary inventory reads must preserve this session's rate limit.
+    #[cfg(feature = "insights")]
+    pub(super) last_stats: Option<Instant>,
     // Limit cold reads even if a worker returns a malformed list or an error.
     attempted: Option<Instant>,
     sample: Option<Sample>,
@@ -126,10 +130,8 @@ pub(super) fn record(hub: &Hub, alias: &str, started: (Instant, u64), result: &R
     if let Ok(mut sessions) = hub.sessions.lock()
         && let Some(session) = sessions.get_mut(alias)
     {
-        session.inventory = Inventory {
-            attempted: Some(started.0),
-            sample,
-        };
+        session.inventory.attempted = Some(started.0);
+        session.inventory.sample = sample;
     }
 }
 

@@ -12,6 +12,8 @@ pub use shared as previews;
 pub mod project_network;
 pub mod projects;
 mod sandboxes;
+#[cfg(feature = "insights")]
+pub use sandboxes::history::History;
 pub mod tasks;
 #[cfg(feature = "terminal")]
 mod terminal;
@@ -907,5 +909,7 @@ mod tests {
         terminal::test_terminal(&writer);
         #[cfg(any(feature = "previews", feature = "member"))]
         shared::test_access(&writer);
+        #[cfg(feature = "insights")]
+        sandboxes::history::test_history(&writer);
     }
 }

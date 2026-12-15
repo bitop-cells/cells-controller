@@ -23,7 +23,18 @@ use std::{
 };
 
 type Reply = Result<Value, Value>;
+#[cfg(feature = "insights")]
+enum StatsLink {
+    Unsupported,
+    Ready,
+    // Keep one ordinary queue position even before the worker dequeues
+    // the advisory sample. Only one exchange runs at a time.
+    Sampling(Option<Box<Job>>),
+}
+
 struct Session {
+    #[cfg(feature = "insights")]
+    stats: StatsLink,
     #[cfg(feature = "pg")]
     inventory: observations::Inventory,
     #[cfg(feature = "pg")]
@@ -38,6 +49,17 @@ impl Session {
     // advertising idle. submit clears waiting before it wakes the link.
     fn prepare_wait(&mut self, rx: &mpsc::Receiver<Job>) -> Option<Job> {
         let next = rx.try_recv().ok();
+        #[cfg(feature = "insights")]
+        let next = next.or_else(|| {
+            // A heartbeat race can leave the sample itself in rx. Only
+            // restore the ordinary queue after that job has been taken.
+            let StatsLink::Sampling(deferred) = &mut self.stats else {
+                return None;
+            };
+            let next = deferred.take();
+            self.stats = StatsLink::Ready;
+            next.map(|job| *job)
+        });
         self.waiting = next.is_none();
         next
     }
@@ -48,6 +70,14 @@ impl Session {
         let idle = std::mem::take(&mut self.waiting);
         if job.advisory && !idle {
             return Err(json!({"error":"worker busy"}));
+        }
+        #[cfg(feature = "insights")]
+        if let StatsLink::Sampling(deferred) = &mut self.stats {
+            if deferred.is_some() {
+                return Err(json!({"error":"host busy or disconnected"}));
+            }
+            *deferred = Some(Box::new(job));
+            return Ok(());
         }
         self.tx
             .try_send(job)
@@ -300,11 +330,17 @@ impl Hub {
         };
         let (tx, rx) = mpsc::sync_channel::<Job>(1);
         let mut sequence = 0u64;
+        #[cfg(feature = "insights")]
+        let bounded_stats = std::cell::Cell::new(false);
         let mut exchange = |args: &[String], read_timeout: Duration| -> io::Result<Reply> {
             sequence += 1;
             conn.sock.set_read_timeout(Some(read_timeout))?;
             link::send(&mut conn, &(sequence, args))?;
             let (echo, reply): (u64, Value) = link::read(&mut conn, link::MAX_FRAME)?;
+            #[cfg(feature = "insights")]
+            if sequence == 1 {
+                bounded_stats.set(reply["stats"] == "bounded-v1");
+            }
             agent_reply(
                 sequence,
                 echo,
@@ -323,6 +359,12 @@ impl Hub {
             sessions.insert(
                 alias.to_owned(),
                 Session {
+                    #[cfg(feature = "insights")]
+                    stats: if bounded_stats.get() {
+                        StatsLink::Ready
+                    } else {
+                        StatsLink::Unsupported
+                    },
                     #[cfg(feature = "pg")]
                     inventory: Default::default(),
                     #[cfg(feature = "pg")]
@@ -537,6 +579,8 @@ mod tests {
     fn advisory_inspect_skips_busy_workers_and_preserves_the_queue() {
         let (tx, rx) = mpsc::sync_channel(1);
         let mut session = Session {
+            #[cfg(feature = "insights")]
+            stats: crate::StatsLink::Unsupported,
             #[cfg(feature = "pg")]
             inventory: Default::default(),
             #[cfg(feature = "pg")]
@@ -571,6 +615,8 @@ mod tests {
     fn task_fetch_queues_once_with_a_short_deadline_and_bounded_link_read() {
         let (tx, rx) = mpsc::sync_channel(1);
         let mut session = Session {
+            #[cfg(feature = "insights")]
+            stats: crate::StatsLink::Unsupported,
             #[cfg(feature = "pg")]
             inventory: Default::default(),
             #[cfg(feature = "pg")]

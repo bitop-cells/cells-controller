@@ -195,6 +195,26 @@ Stream sampling uses the existing advisory slot and never sends commands
 to guests. It does not change assignments, permissions, quota or grants.
 Only the runner's existing API returns directed rules and per-rule counts.
 
+### Cell activity in the disposable stack
+
+The optional `insights` build adds the [member activity read](https://github.com/bitop-cells/cells-docs/blob/main/API.md#member-cell-activity).
+The log shows the last 20 operations attributable to the linked agent on
+one current assignment. Times indicate when the request was recorded.
+The state is the latest recorded outcome. No command, file name, terminal
+data or guest output is included.
+
+Only an idle worker advertising bounded measurements is sampled. One
+sample can run every two seconds per worker until a lifecycle operation
+resets the limit. The controller leaves one queue position available
+for ordinary commands. It waits at most 1.5 seconds for the reading,
+then checks the assignment, boot history and link again. A missing
+measurement leaves the history available if ownership still matches.
+
+Access follows the runner's **current** `compute_owner`. Before changing
+that link, retire the old owner's assignments and verify cleanup.
+Otherwise the new member can see those assignments and the associated
+runner history. Leave this feature off in a standard installation.
+
 ## Compute groups
 
 Deploy the additive ledger schema and controller before enabling the new

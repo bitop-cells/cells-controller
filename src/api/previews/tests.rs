@@ -83,6 +83,8 @@ fn a_preview_can_only_use_the_idle_link_that_issued_it() {
     hub.sessions.lock().unwrap().insert(
         "worker".into(),
         Session {
+            #[cfg(feature = "insights")]
+            stats: crate::StatsLink::Unsupported,
             tx,
             waiting: false,
             inventory: Default::default(),

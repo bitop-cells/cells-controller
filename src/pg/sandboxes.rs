@@ -8,6 +8,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(feature = "insights")]
+pub mod history;
+
 /// The largest runner quota. More live rows than this is never a valid ledger.
 pub const LIMIT: usize = 8;
 

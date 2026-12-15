@@ -117,6 +117,8 @@ fn link(hub: &Hub) -> mpsc::Receiver<Job> {
     hub.sessions.lock().unwrap().insert(
         "west".into(),
         Session {
+            #[cfg(feature = "insights")]
+            stats: crate::StatsLink::Unsupported,
             tx,
             waiting: true,
             inventory: Default::default(),

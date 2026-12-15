@@ -13,6 +13,8 @@ fn link(hub: &Hub, host: &str) -> mpsc::Receiver<Job> {
     hub.sessions.lock().unwrap().insert(
         host.into(),
         Session {
+            #[cfg(feature = "insights")]
+            stats: crate::StatsLink::Unsupported,
             tx,
             waiting: true,
             control: None,

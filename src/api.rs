@@ -1,6 +1,8 @@
 //! Private HTTPS adapter. Roles come from pinned certificates, never headers.
 //! No endpoint accepts arbitrary argv. Each connection serves a single request.
 mod connections;
+#[cfg(feature = "insights")]
+mod insights;
 mod internet;
 #[cfg(any(feature = "terminal", feature = "previews", feature = "member"))]
 mod live;
@@ -873,6 +875,10 @@ where
                 head.method.as_str(),
                 key.is_some(),
             );
+        }
+        #[cfg(feature = "insights")]
+        if let Some(id) = head.uri.path().strip_prefix(insights::PREFIX) {
+            return insights::serve(&hub, &actor, &roster, head.method.as_str(), id, key);
         }
         if head.uri.path() == streams::PATH {
             return streams::serve(&hub, &actor, &account, head.method.as_str(), key, &bytes);
