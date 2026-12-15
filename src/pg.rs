@@ -13,6 +13,8 @@ pub mod containers;
 pub mod control_plane;
 #[cfg(feature = "events")]
 pub mod events;
+#[cfg(feature = "gpu-eval")]
+pub mod gpu;
 #[cfg(feature = "handoff")]
 pub mod handoff;
 #[cfg(feature = "control-plane")]
@@ -44,6 +46,8 @@ pub mod shared;
 pub use shared as previews;
 #[cfg(feature = "policy")]
 pub mod policy;
+#[cfg(feature = "policy-engine")]
+pub mod policy_engine;
 pub mod project_network;
 pub mod projects;
 #[cfg(feature = "project-reader")]
@@ -53,6 +57,8 @@ pub mod renewal;
 mod sandboxes;
 #[cfg(feature = "schedules")]
 pub mod schedules;
+#[cfg(feature = "sdn")]
+pub mod sdn;
 #[cfg(feature = "secrets")]
 pub mod secrets;
 #[cfg(feature = "insights")]
@@ -573,6 +579,15 @@ fn initialize_schema(db: &mut Client) -> io::Result<()> {
         .map_err(db_error)?;
     #[cfg(feature = "long-services")]
     db.batch_execute(include_str!("pg/long_services.sql"))
+        .map_err(db_error)?;
+    #[cfg(feature = "gpu-eval")]
+    db.batch_execute(include_str!("pg/gpu.sql"))
+        .map_err(db_error)?;
+    #[cfg(feature = "sdn")]
+    db.batch_execute(include_str!("pg/sdn.sql"))
+        .map_err(db_error)?;
+    #[cfg(feature = "policy-engine")]
+    db.batch_execute(include_str!("pg/policy_engine.sql"))
         .map_err(db_error)?;
     Ok(())
 }
@@ -1485,5 +1500,11 @@ mod tests {
         long_services::test_long_services(&writer);
         #[cfg(feature = "control-plane")]
         host_enroll::tests::test_host_enroll(&writer);
+        #[cfg(feature = "gpu-eval")]
+        gpu::test_gpu(&writer);
+        #[cfg(feature = "sdn")]
+        sdn::test_sdn(&writer);
+        #[cfg(feature = "policy-engine")]
+        policy_engine::test_policy_engine(&writer);
     }
 }

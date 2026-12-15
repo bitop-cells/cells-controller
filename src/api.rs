@@ -17,12 +17,16 @@ mod control_plane;
 mod egress_sync;
 #[cfg(feature = "events")]
 mod events;
+#[cfg(feature = "gpu-eval")]
+mod gpu;
 #[cfg(feature = "handoff")]
 pub(crate) mod handoff;
 #[cfg(feature = "control-plane")]
 mod host_enroll;
 #[cfg(feature = "pinned-roster")]
 mod identities;
+#[cfg(feature = "catalog")]
+mod image_sync;
 #[cfg(feature = "insights")]
 mod insights;
 mod internet;
@@ -49,6 +53,8 @@ pub(crate) mod member;
 mod net_plane;
 #[cfg(feature = "policy")]
 pub(crate) mod policy;
+#[cfg(feature = "policy-engine")]
+mod policy_engine;
 #[cfg(feature = "previews")]
 pub(crate) mod previews;
 mod project_launch;
@@ -70,6 +76,8 @@ mod reserved;
 pub(crate) mod schedules;
 #[cfg(any(feature = "project-reader", feature = "handoff"))]
 mod scoped;
+#[cfg(feature = "sdn")]
+mod sdn;
 #[cfg(feature = "secrets")]
 pub(crate) mod secrets;
 #[cfg(feature = "snapshots")]
@@ -91,7 +99,7 @@ use super::*;
 use cells_controller::pg;
 use cells_core::{
     compute::Launch,
-    preview::{Assessment, Constraint, Preview},
+    preview::{Assessment, Constraint, PolicyReason, Preview},
 };
 use http_body_util::{BodyExt, Full, Limited, StreamBody, combinators::UnsyncBoxBody};
 use hyper::{
@@ -431,8 +439,40 @@ fn extended_task_run(start: bool, arch: Option<&Value>, spec: &Launch) -> bool {
         && runner_size(spec)
         && (3601..=7200).contains(&spec.lease_seconds)
 }
+const RUNNER_MAX_TTL_SECONDS: u32 = 3600;
+
+fn runner_policy_refusal(spec: &Launch) -> Option<(PolicyReason, String)> {
+    if !runner_size(spec) {
+        return Some((
+            PolicyReason::ClassNotAllowed,
+            format!(
+                "Requested size ({} vCPU, {} MiB RAM, {} GiB disk) is not allowed by runner policy (max 1 vCPU, 1024 MiB RAM, 4 GiB disk; use nano or micro).",
+                spec.resources.vcpu, spec.resources.memory_mib, spec.resources.scratch_gib
+            ),
+        ));
+    }
+    if spec.lease_seconds > RUNNER_MAX_TTL_SECONDS {
+        return Some((
+            PolicyReason::TtlExceedsLimit,
+            format!(
+                "Requested TTL {}s exceeds runner max TTL of {}s. Reduce ttl to {} seconds or less.",
+                spec.lease_seconds, RUNNER_MAX_TTL_SECONDS, RUNNER_MAX_TTL_SECONDS
+            ),
+        ));
+    }
+    if spec.network != "none" {
+        return Some((
+            PolicyReason::NetworkNotApproved,
+            format!(
+                "Network mode '{}' is not approved for this runner policy (allowed: 'none').",
+                spec.network
+            ),
+        ));
+    }
+    None
+}
 fn runner_allowed(spec: &Launch) -> bool {
-    runner_size(spec) && spec.network == "none" && spec.lease_seconds <= 3600
+    runner_policy_refusal(spec).is_none()
 }
 fn runner_size(spec: &Launch) -> bool {
     spec.resources.vcpu <= 1 && spec.resources.memory_mib <= 1024 && spec.resources.scratch_gib <= 4
@@ -515,8 +555,15 @@ fn assess(
     let Ok(spec) = request.launch() else {
         return bad();
     };
-    if !runner_allowed(&spec) {
-        return reply(200, json!(Assessment::blocked(Constraint::RunnerPolicy)));
+    if let Some((policy_reason, detail)) = runner_policy_refusal(&spec) {
+        return reply(
+            200,
+            json!(Assessment::blocked_policy(
+                Constraint::RunnerPolicy,
+                policy_reason,
+                detail,
+            )),
+        );
     }
     // Bound the fanout independently of the listener's normal request budget.
     let Ok(_slot) = hub.preview_gate.try_lock() else {
@@ -527,9 +574,26 @@ fn assess(
     };
     let result = match writer.preview_admission(actor, account.quota, &spec) {
         Err(_) => return error(503, "quota unavailable"),
-        Ok((cap, _)) if cap.paused => Assessment::blocked(Constraint::RunnerPolicy),
+        Ok((cap, _)) if cap.paused => Assessment::blocked_policy(
+            Constraint::RunnerPolicy,
+            PolicyReason::RunnerPaused,
+            "Runner launches are currently paused by policy. Wait for an operator to resume this runner.",
+        ),
         Ok((cap, fits)) if !fits || cap.used >= i64::from(cap.quota) => {
-            Assessment::blocked(Constraint::QuotaExceeded)
+            let detail = if cap.used >= i64::from(cap.quota) {
+                format!(
+                    "Runner active Cell quota is exhausted ({}/{} active Cells). Delete an existing Cell before launching another.",
+                    cap.used, cap.quota
+                )
+            } else {
+                "Runner or team resource quota is exhausted for this request. Reduce requested resources or delete an existing Cell."
+                    .into()
+            };
+            Assessment::blocked_policy(
+                Constraint::QuotaExceeded,
+                PolicyReason::QuotaExhausted,
+                detail,
+            )
         }
         Ok(_) => {
             let vm_hosts = hub.microvm_hosts();
@@ -1175,6 +1239,18 @@ where
                 &bytes,
             );
         }
+        #[cfg(feature = "sdn")]
+        if sdn::route(head.uri.path()) {
+            return sdn::serve(
+                &hub,
+                &actor,
+                &roster,
+                head.method.as_str(),
+                head.uri.path(),
+                key,
+                &bytes,
+            );
+        }
         #[cfg(feature = "net-plane")]
         if net_plane::route(head.uri.path()) {
             return net_plane::serve(
@@ -1202,6 +1278,30 @@ where
         #[cfg(feature = "long-services")]
         if long_services::route(head.uri.path()) {
             return long_services::serve(
+                &hub,
+                &actor,
+                &roster,
+                head.method.as_str(),
+                head.uri.path(),
+                key,
+                &bytes,
+            );
+        }
+        #[cfg(feature = "gpu-eval")]
+        if gpu::route(head.uri.path()) {
+            return gpu::serve(
+                &hub,
+                &actor,
+                &roster,
+                head.method.as_str(),
+                head.uri.path(),
+                key,
+                &bytes,
+            );
+        }
+        #[cfg(feature = "policy-engine")]
+        if policy_engine::route(head.uri.path()) {
+            return policy_engine::serve(
                 &hub,
                 &actor,
                 &roster,
@@ -1846,6 +1946,95 @@ pub(crate) mod tests {
             )
             .unwrap();
             assert_eq!(runner_allowed(&launch), allowed);
+        }
+    }
+
+    #[tokio::test]
+    async fn preview_returns_specific_policy_reason_and_detail() {
+        let ttl_launch = Launch::parse("preview", &["--class", "micro", "--ttl", "7200"]).unwrap();
+        let (reason, detail) = runner_policy_refusal(&ttl_launch).unwrap();
+        assert_eq!(reason, PolicyReason::TtlExceedsLimit);
+        assert!(detail.contains("7200") && detail.contains("3600"));
+
+        let class_launch = Launch::parse("preview", &["--class", "small", "--ttl", "300"]).unwrap();
+        let (reason, detail) = runner_policy_refusal(&class_launch).unwrap();
+        assert_eq!(reason, PolicyReason::ClassNotAllowed);
+        assert!(detail.contains("nano or micro"));
+
+        let net_launch = Launch::parse(
+            "preview",
+            &[
+                "--class",
+                "nano",
+                "--image",
+                "ubuntu",
+                "--ttl",
+                "300",
+                "--network",
+                "internet",
+            ],
+        )
+        .unwrap();
+        let (reason, detail) = runner_policy_refusal(&net_launch).unwrap();
+        assert_eq!(reason, PolicyReason::NetworkNotApproved);
+        assert!(detail.contains("internet"));
+
+        let hub = isolated_hub();
+        let runner = Account {
+            role: Role::Runner,
+            kind: "service".into(),
+            quota: 1,
+            compute_owner: None,
+            compute_network: None,
+            grant: None,
+        };
+        let call = |body: Value| {
+            route(
+                &hub,
+                "runner",
+                &runner,
+                "POST",
+                "/v1/placements/preview",
+                None,
+                body,
+            )
+        };
+        let ttl_resp = call(json!({"class": "nano", "image": "ubuntu", "ttl": 7200}));
+        assert_eq!(ttl_resp.status(), 200);
+        let ttl_bytes = ttl_resp.into_body().collect().await.unwrap().to_bytes();
+        let ttl_json: Value = serde_json::from_slice(&ttl_bytes).unwrap();
+        assert_eq!(ttl_json["decision"], "blocked");
+        assert_eq!(ttl_json["reasons"], json!(["runner_policy"]));
+        assert_eq!(ttl_json["policy_reason"], "ttl_exceeds_limit");
+        assert!(
+            ttl_json["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("3600"))
+        );
+
+        let class_resp = call(json!({"class": "large", "image": "ubuntu", "ttl": 300}));
+        assert_eq!(class_resp.status(), 200);
+        let class_bytes = class_resp.into_body().collect().await.unwrap().to_bytes();
+        let class_json: Value = serde_json::from_slice(&class_bytes).unwrap();
+        assert_eq!(class_json["decision"], "blocked");
+        assert_eq!(class_json["reasons"], json!(["runner_policy"]));
+        assert_eq!(class_json["policy_reason"], "class_not_allowed");
+        assert!(class_json["detail"].is_string());
+
+        #[cfg(feature = "containers")]
+        {
+            let body =
+                json!({"isolation": "container", "class": "nano", "image": "ubuntu", "ttl": 300});
+            let bytes = serde_json::to_vec(&body).unwrap();
+            let iso_resp =
+                containers::preview(&hub, "runner", &runner, None, &bytes, &body).unwrap();
+            assert_eq!(iso_resp.status(), 200);
+            let iso_bytes = iso_resp.into_body().collect().await.unwrap().to_bytes();
+            let iso_json: Value = serde_json::from_slice(&iso_bytes).unwrap();
+            assert_eq!(iso_json["decision"], "blocked");
+            assert_eq!(iso_json["reasons"], json!(["runner_policy"]));
+            assert_eq!(iso_json["policy_reason"], "isolation_not_allowed");
+            assert!(iso_json["detail"].is_string());
         }
     }
 

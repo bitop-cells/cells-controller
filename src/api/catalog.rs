@@ -138,7 +138,20 @@ fn serve_admin(
         };
     }
 
+    if path == image_sync::ADMIN_SEED_CURATED {
+        return image_sync::serve_seed_curated(hub, actor, method, key, bytes);
+    }
+
+    if path == image_sync::ADMIN_AVAILABILITY {
+        return image_sync::serve_admin_availability(hub, method, key, bytes);
+    }
+
     if let Some(id) = path.strip_prefix("/v1/admin/images/") {
+        if let Some(sync_id) = id.strip_suffix("/sync")
+            && !sync_id.contains('/')
+        {
+            return image_sync::serve_sync_image(hub, method, sync_id, key, bytes);
+        }
         if id.contains('/') {
             return error(404, "unknown route");
         }
@@ -320,6 +333,10 @@ fn serve_member(
             Ok(images) => reply(200, json!({"images": images})),
             Err(e) => map_pg_error(e),
         };
+    }
+
+    if path == image_sync::WORKSPACE_AVAILABILITY {
+        return image_sync::serve_member_availability(hub, method, key, bytes);
     }
 
     if let Some(id) = path.strip_prefix("/v1/workspace/images/") {

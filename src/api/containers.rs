@@ -203,10 +203,10 @@ pub(super) fn preview(
     let Ok(req) = serde_json::from_slice::<PreviewReq<'_>>(bytes) else {
         return Some(bad());
     };
-    if req.isolation != "container" || !(15..=3600).contains(&req.ttl) {
+    if req.isolation != "container" || !(15..=86400).contains(&req.ttl) {
         return Some(bad());
     }
-    if !matches!(req.class, "nano" | "micro")
+    if !matches!(req.class, "nano" | "micro" | "small" | "medium" | "large")
         || !matches!(req.image, "ubuntu" | "ubuntu:24.04" | "busybox")
         || req.arch.is_some_and(|a| !matches!(a, "amd64" | "arm64"))
     {
@@ -215,16 +215,49 @@ pub(super) fn preview(
     let Some(e) = authorized(hub, actor, account) else {
         return Some(reply(
             200,
-            json!(Assessment::blocked(Constraint::RunnerPolicy)),
+            json!(Assessment::blocked_policy(
+                Constraint::RunnerPolicy,
+                PolicyReason::IsolationNotAllowed,
+                "Container isolation is not approved for this runner.",
+            )),
         ));
     };
-    if req.class != "nano"
-        || !matches!(req.image, "ubuntu" | "ubuntu:24.04")
+    if req.ttl > RUNNER_MAX_TTL_SECONDS {
+        return Some(reply(
+            200,
+            json!(Assessment::blocked_policy(
+                Constraint::RunnerPolicy,
+                PolicyReason::TtlExceedsLimit,
+                format!(
+                    "Requested TTL {}s exceeds runner max TTL of {}s. Reduce ttl to {} seconds or less.",
+                    req.ttl, RUNNER_MAX_TTL_SECONDS, RUNNER_MAX_TTL_SECONDS
+                ),
+            )),
+        ));
+    }
+    if req.class != "nano" {
+        return Some(reply(
+            200,
+            json!(Assessment::blocked_policy(
+                Constraint::UnsupportedIsolation,
+                PolicyReason::ClassNotAllowed,
+                format!(
+                    "Class '{}' is not allowed for container isolation (only 'nano' is supported).",
+                    req.class
+                ),
+            )),
+        ));
+    }
+    if !matches!(req.image, "ubuntu" | "ubuntu:24.04")
         || req.arch.is_some_and(|a| a != e.provider.arch)
     {
         return Some(reply(
             200,
-            json!(Assessment::blocked(Constraint::UnsupportedIsolation)),
+            json!(Assessment::blocked_policy(
+                Constraint::UnsupportedIsolation,
+                PolicyReason::IsolationNotAllowed,
+                "Requested image or architecture is not supported by container isolation for this runner.",
+            )),
         ));
     }
     let Ok(_slot) = hub.preview_gate.try_lock() else {
@@ -238,13 +271,24 @@ pub(super) fn preview(
         Ok(cap) if cap.paused => {
             return Some(reply(
                 200,
-                json!(Assessment::blocked(Constraint::RunnerPolicy)),
+                json!(Assessment::blocked_policy(
+                    Constraint::RunnerPolicy,
+                    PolicyReason::RunnerPaused,
+                    "Runner launches are currently paused by policy. Wait for an operator to resume this runner.",
+                )),
             ));
         }
         Ok(cap) if cap.used >= i64::from(cap.quota) => {
             return Some(reply(
                 200,
-                json!(Assessment::blocked(Constraint::QuotaExceeded)),
+                json!(Assessment::blocked_policy(
+                    Constraint::QuotaExceeded,
+                    PolicyReason::QuotaExhausted,
+                    format!(
+                        "Runner active Cell quota is exhausted ({}/{} active Cells). Delete an existing Cell before launching another.",
+                        cap.used, cap.quota
+                    ),
+                )),
             ));
         }
         Ok(_) => {}

@@ -188,6 +188,8 @@ impl Router<'_> {
             return Assessment {
                 decision: Decision::Fits,
                 reasons: vec![],
+                policy_reason: None,
+                detail: None,
             };
         }
         for reason in plan.evaluations.into_iter().flat_map(|e| e.reasons) {
@@ -207,6 +209,8 @@ impl Router<'_> {
         Assessment {
             decision,
             reasons: reasons.into_iter().collect(),
+            policy_reason: None,
+            detail: None,
         }
     }
 

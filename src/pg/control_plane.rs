@@ -792,6 +792,22 @@ impl Writer {
         })
     }
 
+    pub fn active_cells_for_actors(&self, actors: &[&str]) -> Result<u16> {
+        if actors.is_empty() {
+            return Ok(0);
+        }
+        self.cp_tx(|tx, _| {
+            let count: i64 = tx
+                .query_one(
+                    "SELECT count(*) FROM ownership
+                     WHERE actor = ANY($1::text[]) AND released_at IS NULL",
+                    &[&actors],
+                )?
+                .get(0);
+            Ok(u16::try_from(count.max(0)).unwrap_or(u16::MAX))
+        })
+    }
+
     pub fn upsert_pool(&self, actor: &str, pool: &PoolSpec) -> Result<PoolSpec> {
         self.cp_tx(|tx, ts| upsert_pool_tx(tx, actor, "upsert", pool, ts))
     }
