@@ -380,6 +380,8 @@ mod tests {
             lifecycle: Default::default(),
             #[cfg(feature = "policy")]
             policy: Default::default(),
+            #[cfg(feature = "snapshots")]
+            snapshot: None,
             #[cfg(feature = "volumes")]
             volume: None,
         };

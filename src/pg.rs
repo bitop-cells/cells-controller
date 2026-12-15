@@ -7,6 +7,7 @@ pub mod lifecycle;
     feature = "terminal",
     feature = "previews",
     feature = "member",
+    feature = "snapshots",
     feature = "volumes",
     feature = "lifecycle"
 ))]
@@ -24,6 +25,8 @@ pub mod projects;
 mod sandboxes;
 #[cfg(feature = "insights")]
 pub use sandboxes::history::History;
+#[cfg(feature = "snapshots")]
+pub mod snapshots;
 pub mod tasks;
 #[cfg(feature = "terminal")]
 mod terminal;
@@ -298,6 +301,9 @@ fn refuse_active_policy(db: &mut Client) -> io::Result<()> {
 }
 fn initialize_schema(db: &mut Client) -> io::Result<()> {
     db.batch_execute(include_str!("ledger.sql"))
+        .map_err(db_error)?;
+    #[cfg(feature = "snapshots")]
+    db.batch_execute(include_str!("pg/snapshots.sql"))
         .map_err(db_error)?;
     #[cfg(feature = "policy")]
     db.batch_execute(include_str!("pg/policy.sql"))
@@ -1103,5 +1109,7 @@ mod tests {
         policy::test_policies(&writer, &mut ledger, dir);
         #[cfg(feature = "volumes")]
         volumes::test_volumes(&writer);
+        #[cfg(feature = "snapshots")]
+        snapshots::test_snapshots(&writer);
     }
 }

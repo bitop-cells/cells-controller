@@ -121,7 +121,7 @@ pub(super) fn resolve_in(
     let lifecycle = tx
         .query(
             "SELECT seq, verb, state, host FROM operations
-             WHERE cell_id = $1 AND verb IN ('stop', 'start', 'delete')
+             WHERE cell_id = $1 AND verb IN ('stop', 'start', 'delete', 'member-delete')
              ORDER BY seq ASC",
             &[&cid],
         )
@@ -133,7 +133,7 @@ pub(super) fn resolve_in(
         let op_host: Option<String> = row.try_get(3).map_err(drop)?;
         // Any delete, any pending or unconfirmed transition, anomalous order
         // or a transition not confirmed on this exact host refuses.
-        if verb == "delete"
+        if matches!(verb.as_str(), "delete" | "member-delete")
             || state != "ok"
             || seq <= launch_seq
             || op_host.as_deref() != Some(host.as_str())

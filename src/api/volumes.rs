@@ -2,44 +2,18 @@
 //! host, runner, account, mount location, capacity or provisioning action.
 use super::*;
 use cells_core::volume::{Action, Change, Policy, VERSION, Volume, key};
-use std::os::unix::fs::MetadataExt;
 
 pub(crate) fn load(dir: &Path) -> io::Result<Option<Policy>> {
-    let path = dir.join("volume.json");
-    let meta = match path.symlink_metadata() {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-        Ok(m) => m,
-    };
-    if !meta.is_file()
-        || meta.nlink() != 1
-        || meta.mode() & 0o7777 != 0o600
-        || meta.uid() != dir.metadata()?.uid()
-        || meta.len() > 512
-    {
-        return Err(fail("invalid volume policy file"));
-    }
-    Policy::parse(&fs::read(path)?)
-        .map(Some)
-        .ok_or_else(|| fail("invalid volume policy"))
+    reserved::load(dir, "volume.json", Policy::parse)
 }
 
 fn linked(policy: &Policy, roster: &Roster) -> bool {
-    roster
-        .get(&policy.runner)
-        .is_some_and(|a| a.dedicated_runner() && a.compute_owner.as_ref() == Some(&policy.owner))
-        && roster.get(&policy.owner).is_some_and(Account::member)
+    reserved::linked(roster, &policy.runner, &policy.owner)
 }
 
 pub(super) fn validate(hub: &Hub, roster: &Roster) -> io::Result<()> {
     if let Some(policy) = &hub.volume
-        && (hub.writer.is_none()
-            || !linked(policy, roster)
-            || !hub
-                .sites
-                .as_ref()
-                .and_then(|s| s.get(&policy.host))
-                .is_some_and(|s| s["arch"] == "arm64" && s["trust"] == "private"))
+        && (!linked(policy, roster) || !reserved::private_arm(hub, &policy.host))
     {
         return Err(fail(
             "volume needs a linked runner, ledger and enrolled private ARM64 host",

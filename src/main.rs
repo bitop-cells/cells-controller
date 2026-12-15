@@ -132,9 +132,23 @@ impl Job {
     fn expired(&self, now: Instant) -> bool {
         now >= self.until
     }
+
+    fn cancelled(&self) -> Value {
+        let verb = self.args.first().map(String::as_str);
+        #[cfg(feature = "snapshots")]
+        let verb = if verb == Some("snapshot-v1") && self.args.get(1).is_some_and(|v| v == "launch")
+        {
+            Some("run")
+        } else {
+            verb
+        };
+        unsent(verb, json!({"error":"host busy; request not sent"}))
+    }
 }
 
 struct Hub {
+    #[cfg(feature = "snapshots")]
+    snapshot: Option<cells_core::snapshot::Policy>,
     #[cfg(feature = "volumes")]
     volume: Option<cells_core::volume::Policy>,
     #[cfg(feature = "lifecycle")]
@@ -242,6 +256,8 @@ impl Hub {
             lifecycle: api::lifecycle::Registry::load(&state)?,
             #[cfg(feature = "policy")]
             policy: api::policy::Authority::load(&state)?,
+            #[cfg(feature = "snapshots")]
+            snapshot: api::snapshots::load(&state)?,
             #[cfg(feature = "volumes")]
             volume: api::volumes::load(&state)?,
             state,
@@ -473,10 +489,7 @@ impl Hub {
                                 .as_ref()
                                 .is_some_and(|a| !a.dispatch(self, alias));
                         if cancelled {
-                            let failure = unsent(
-                                job.args.first().map(String::as_str),
-                                json!({"error":"host busy; request not sent"}),
-                            );
+                            let failure = job.cancelled();
                             let _ = job.reply.send(Err(failure));
                             continue;
                         }

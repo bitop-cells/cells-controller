@@ -50,6 +50,8 @@ fn inventory(c: &mut Controller, host: &str, response: Value) -> Result<Vec<Valu
         .ok_or_else(|| error("bad inventory"))?
         .clone();
     let mut records = Vec::new();
+    let mut names = std::collections::BTreeSet::new();
+    let mut ids = std::collections::BTreeSet::new();
     for item in &mut items {
         // A list only reconciles its authenticated host. Validate the
         // entire response before it can remove even one old assignment.
@@ -59,6 +61,18 @@ fn inventory(c: &mut Controller, host: &str, response: Value) -> Result<Vec<Valu
         }
         let name = item["name"].as_str().ok_or_else(|| error("missing name"))?;
         let id = item["id"].as_str().ok_or_else(|| error("missing ID"))?;
+        if !cells_core::compute::label(name)
+            || !id.strip_prefix("c-").is_some_and(|hex| {
+                hex.len() == 32
+                    && hex
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+            || !names.insert(name.to_owned())
+            || !ids.insert(id.to_owned())
+        {
+            return Err(error("bad inventory identity"));
+        }
         records.push((name.to_owned(), id.to_owned()));
         item["host"] = json!(host);
     }
@@ -411,6 +425,18 @@ mod delete_tests {
             let response =
                 json!([{"name":"replacement","id":"c-22222222222222222222222222222222"},bad]);
             assert!(inventory(&mut store, "worker", response).is_err());
+            assert_eq!(store.destination(ID).unwrap().as_deref(), Some("worker"));
+            assert_eq!(store.assigned("replacement").unwrap(), None);
+        }
+        let next = json!({"name":"replacement","id":"c-22222222222222222222222222222222"});
+        for other in [
+            json!({"name":"second","id":""}),
+            json!({"name":"../invalid","id":ID}),
+            json!({"name":"second","id":next["id"]}),
+            json!({"name":"replacement","id":ID}),
+            json!({"name":"second","id":"c-3333333333333333333333333333333A"}),
+        ] {
+            assert!(inventory(&mut store, "worker", json!([next, other])).is_err());
             assert_eq!(store.destination(ID).unwrap().as_deref(), Some("worker"));
             assert_eq!(store.assigned("replacement").unwrap(), None);
         }

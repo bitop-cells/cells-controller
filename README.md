@@ -276,6 +276,46 @@ neither reserves capacity nor guarantees the same worker at launch.
 Use the [disposable stack](https://github.com/bitop-cells/cells-web#verify-reusable-launch-templates)
 to test this feature.
 
+### Reconcile a snapshot in the disposable stack
+
+The [snapshot test](https://github.com/bitop-cells/cells-web#verify-agent-snapshots-and-clones)
+uses a separate PostgreSQL database and an optional `snapshots` build.
+The controller reads `snapshot.json` from its state directory. The file
+must be a regular file with a single link, mode `0600` and the same owner
+as that directory. Its version, snapshot ID, dedicated runner, linked
+member and private ARM64 host must match the worker reservation.
+Keep those identities fixed for the life of the test.
+
+After an uncertain operation, suspend further changes and preserve the
+launcher journal. Inspect the slot with `cell_snapshot`. Use read-only
+access to the test ledger. For save and delete use the original request
+ID. For launch use the runner-derived key in `launch-<key>.json`. Check
+that the journal matches the intended snapshot and revision.
+
+```sql
+SELECT op.request_id, op.actor, op.verb, op.state, op.host, op.cell_id,
+       l.saved_by, r.member_id, r.snapshot_id, r.revision, r.receipt
+FROM operations AS op
+LEFT JOIN snapshot_launches AS l ON l.request_id = op.request_id
+LEFT JOIN snapshot_receipts AS r
+  ON r.request_id = COALESCE(l.saved_by, op.request_id)
+WHERE op.request_id = :'key';
+```
+
+Set the `key` variable in `psql` to the full 32-digit hex key. Match
+the runner, owner, worker, ID and revision against the original request.
+For an `ok` save or delete, compare the stored successor receipt with
+the expected source or empty slot. For an `ok` clone, verify `saved_by`
+against the reviewed save, then check the assignment, lease and running
+Cell with the launcher. A launch records one ordinary `run` operation.
+
+A lost worker acknowledgement can leave an image without a confirmed
+save or a clone with a pending charge. Missing receipts, conflicting
+state, `dispatched` and `unconfirmed` all require inspection. Keep the
+reservation until the worker and ledger agree. Do not replay a request,
+edit the ledger or infer deletion from an empty list. There is no
+automatic recovery for these cases.
+
 ## Compute groups
 
 Deploy the additive ledger schema and controller before enabling the new

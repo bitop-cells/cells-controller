@@ -10,6 +10,7 @@ pub(crate) mod lifecycle;
     feature = "terminal",
     feature = "previews",
     feature = "member",
+    feature = "snapshots",
     feature = "volumes",
     feature = "lifecycle"
 ))]
@@ -22,6 +23,10 @@ pub(crate) mod policy;
 pub(crate) mod previews;
 mod project_launch;
 mod projects;
+#[cfg(any(feature = "volumes", feature = "snapshots"))]
+mod reserved;
+#[cfg(feature = "snapshots")]
+pub(crate) mod snapshots;
 mod streams;
 mod tasks;
 #[cfg(feature = "terminal")]
@@ -956,6 +961,10 @@ where
         {
             return template_preview(&hub, &actor, &account, key, &bytes);
         }
+        #[cfg(feature = "snapshots")]
+        if let Some(route) = snapshots::Route::parse(head.uri.path()) {
+            return route.serve(&hub, &actor, &roster, head.method.as_str(), key, &bytes);
+        }
         #[cfg(feature = "volumes")]
         if let Some(route) = volumes::Route::parse(head.uri.path()) {
             return route.serve(&hub, &actor, &roster, head.method.as_str(), key, &bytes);
@@ -1052,6 +1061,8 @@ pub(super) fn start(listener: TcpListener, hub: Arc<Hub>) -> io::Result<()> {
     let accounts = Arc::new(roster(&hub)?);
     #[cfg(feature = "policy")]
     hub.policy.validate(&accounts, hub.writer.as_ref())?;
+    #[cfg(feature = "snapshots")]
+    snapshots::validate(&hub, &accounts)?;
     #[cfg(feature = "volumes")]
     volumes::validate(&hub, &accounts)?;
     let maintenance = Arc::downgrade(&hub);
@@ -1206,6 +1217,8 @@ pub(crate) mod tests {
             lifecycle: Default::default(),
             #[cfg(feature = "policy")]
             policy: Default::default(),
+            #[cfg(feature = "snapshots")]
+            snapshot: None,
             #[cfg(feature = "volumes")]
             volume: None,
         }

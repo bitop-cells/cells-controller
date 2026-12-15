@@ -105,7 +105,14 @@ impl Sample {
 // Called by the serial link loop before dispatch, even if the reply later
 // goes missing. Only that loop can install a sample for its session.
 pub(super) fn before(hub: &Hub, alias: &str, args: &[String]) -> Option<(Instant, u64)> {
-    match args.first()?.as_str() {
+    let verb = args.first()?.as_str();
+    #[cfg(feature = "snapshots")]
+    let verb = if verb == "snapshot-v1" && args.get(1).is_some_and(|s| s == "launch") {
+        "run"
+    } else {
+        verb
+    };
+    match verb {
         "list" if args.len() == 1 => Some((Instant::now(), now()?)),
         "start" | "stop" | "delete" | "create" | "run" | "clone" => {
             let mut sessions = hub.sessions.lock().ok()?;
