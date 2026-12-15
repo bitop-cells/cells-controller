@@ -215,6 +215,27 @@ that link, retire the old owner's assignments and verify cleanup.
 Otherwise the new member can see those assignments and the associated
 runner history. Leave this feature off in a standard installation.
 
+### Member lifecycle controls in the disposable stack
+
+The `lifecycle` feature lets a linked runner offer one change on an
+isolated Ubuntu Cell. The [test portal](https://github.com/bitop-cells/cells-web/blob/main/PORTAL.md#one-approved-cell-action)
+must also sign the member's confirmation with a separate short-lived
+login binding. A member certificate alone cannot dispatch a change.
+
+The controller holds approvals in memory. A worker connection change,
+a conflicting lifecycle change or a controller restart invalidates
+outstanding offers. Only the first matching confirmation consumes
+an offer. Revocation or sign-out can cancel that attempt through its
+final check at the worker link. Neither can recall an admitted command.
+
+The writer records both the member confirmation and the runner operation.
+A command that missed its deadline before transmission retains its spent
+IDs with an `-unsent` suffix on the operation verbs. A lost reply after
+transmission leaves an uncertain outcome. Check the ledger and worker.
+An empty inventory alone cannot release quota for an unconfirmed member
+deletion. Verify both the unit and the disk before resolving a reservation.
+Keep this experiment out of the standard deployment.
+
 ## Compute groups
 
 Deploy the additive ledger schema and controller before enabling the new

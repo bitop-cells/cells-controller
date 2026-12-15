@@ -1,7 +1,14 @@
 //! PostgreSQL storage for the single-writer service. Connections use
 //! verified server names and the dedicated CNPG CA. No URI in argv or logs.
 pub mod connections;
-#[cfg(any(feature = "terminal", feature = "previews", feature = "member"))]
+#[cfg(feature = "lifecycle")]
+pub mod lifecycle;
+#[cfg(any(
+    feature = "terminal",
+    feature = "previews",
+    feature = "member",
+    feature = "lifecycle"
+))]
 mod live;
 #[cfg(test)]
 mod network;
@@ -317,7 +324,19 @@ impl Ledger {
             )
             .map_err(db_error)?;
         }
-        tx.execute("UPDATE ownership SET released_at=clock_timestamp() WHERE host=$1 AND cell_id IS NOT NULL AND released_at IS NULL AND NOT EXISTS (SELECT FROM assignments a WHERE a.id=ownership.cell_id)",&[&host]).map_err(db_error)?;
+        // Inventory can drop a missing assignment, but a missing row does
+        // not prove both disk and unit removal after an uncertain member
+        // deletion. Preserve that charge even across a feature downgrade.
+        tx.execute(
+            "UPDATE ownership o SET released_at=clock_timestamp()
+             WHERE o.host=$1 AND o.cell_id IS NOT NULL AND o.released_at IS NULL
+               AND NOT EXISTS (SELECT FROM assignments a WHERE a.id=o.cell_id)
+               AND NOT EXISTS (SELECT FROM operations p
+                   WHERE p.verb='member-delete' AND p.state<>'ok'
+                     AND p.cell_id=o.cell_id AND p.host=o.host)",
+            &[&host],
+        )
+        .map_err(db_error)?;
         tx.commit().map_err(db_error)
     }
 }
@@ -389,6 +408,13 @@ fn claim(
         |_: postgres::Error| json!({"error":"unable to record intent","request_id":token});
     let (network, name) = (launch.map(|l| l.network), launch.map(|l| l.name));
     let mut tx = db.transaction().map_err(failure)?;
+    // An AFTER INSERT trigger takes this lock too late to order the
+    // generated sequence against a concurrent member lifecycle intent.
+    // Both paths must acquire it before assigning either sequence.
+    if matches!(verb, "start" | "stop" | "delete") {
+        tx.query_one("SELECT pg_advisory_xact_lock(438496305003)", &[])
+            .map_err(failure)?;
+    }
     let inserted=tx.execute("INSERT INTO operations(request_id,verb,host,cell_id,state,actor,network,launch_name) VALUES ($1,$2,$3,$4,'dispatched',$5,$6,$7) ON CONFLICT DO NOTHING",&[&token,&verb,&target,&cid,&actor,&network,&name]).map_err(failure)?;
     if inserted != 1 {
         return Err(json!({"error":"request already recorded; check events","request_id":token}));
@@ -911,5 +937,7 @@ mod tests {
         shared::test_access(&writer);
         #[cfg(feature = "insights")]
         sandboxes::history::test_history(&writer);
+        #[cfg(feature = "lifecycle")]
+        lifecycle::test_actions(&writer, &mut ledger);
     }
 }

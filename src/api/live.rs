@@ -6,6 +6,7 @@ pub(super) fn clock() -> Option<u64> {
     Some(SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs())
 }
 
+#[cfg(any(feature = "terminal", feature = "member", feature = "previews"))]
 pub(super) fn lease(
     status: &Value,
     reference: &str,

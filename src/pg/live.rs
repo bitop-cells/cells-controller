@@ -4,16 +4,17 @@ use super::{Approval, id};
 use cells_core::compute::label;
 use postgres::{Client, IsolationLevel};
 
-/// What the ledger says the worker must still be running.
+/// The allocation the worker must still hold.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Target {
-    launch_key: String,
+    pub(super) launch_key: String,
     pub(super) host: String,
     pub(super) name: String,
     pub(super) network: &'static str,
 }
 
 /// Malformed rows and read failures are `Err`; any refusal is `Ok(None)`.
+#[cfg(any(feature = "terminal", feature = "previews", feature = "member"))]
 pub(super) fn resolve(
     db: &mut Client,
     actor: &str,
@@ -21,12 +22,38 @@ pub(super) fn resolve(
     generation: u64,
     approval: Approval,
 ) -> Result<Option<Target>, ()> {
+    power(db, actor, cid, generation, approval, true)
+}
+
+pub(super) fn power(
+    db: &mut Client,
+    actor: &str,
+    cid: &str,
+    generation: u64,
+    approval: Approval,
+    running: bool,
+) -> Result<Option<Target>, ()> {
     let mut tx = db
         .build_transaction()
         .read_only(true)
         .isolation_level(IsolationLevel::RepeatableRead)
         .start()
         .map_err(drop)?;
+    let result = resolve_in(&mut tx, actor, cid, generation, approval, running)?;
+    tx.commit().map_err(drop)?;
+    Ok(result)
+}
+
+/// A stopped Cell needs a confirmed ledger state. Missing ownership, an
+/// unconfirmed transition or a different generation can never establish it.
+pub(super) fn resolve_in(
+    tx: &mut postgres::Transaction<'_>,
+    actor: &str,
+    cid: &str,
+    generation: u64,
+    approval: Approval,
+    running: bool,
+) -> Result<Option<Target>, ()> {
     // The caller's unreleased ownership, its confirmed launch and the current
     // assignment must agree on Cell, host, actor, key and derived name.
     let rows = tx
@@ -122,11 +149,12 @@ pub(super) fn resolve(
             _ => return Ok(None),
         }
     }
-    tx.commit().map_err(drop)?;
-    Ok((online && boots == generation).then_some(Target {
-        launch_key,
-        host,
-        name,
-        network,
-    }))
+    Ok(
+        (online == running && boots == generation).then_some(Target {
+            launch_key,
+            host,
+            name,
+            network,
+        }),
+    )
 }

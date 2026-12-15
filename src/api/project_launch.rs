@@ -376,6 +376,8 @@ mod tests {
             app_previews: Default::default(),
             #[cfg(feature = "member")]
             member_access: Default::default(),
+            #[cfg(feature = "lifecycle")]
+            lifecycle: Default::default(),
         };
         let (obj, spec) = request(json!({}));
         let decide = |a: &Account, admin, spec: &Launch| {

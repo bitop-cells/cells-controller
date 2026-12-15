@@ -4,7 +4,14 @@ mod connections;
 #[cfg(feature = "insights")]
 mod insights;
 mod internet;
-#[cfg(any(feature = "terminal", feature = "previews", feature = "member"))]
+#[cfg(feature = "lifecycle")]
+pub(crate) mod lifecycle;
+#[cfg(any(
+    feature = "terminal",
+    feature = "previews",
+    feature = "member",
+    feature = "lifecycle"
+))]
 mod live;
 #[cfg(feature = "member")]
 pub(crate) mod member;
@@ -847,6 +854,10 @@ where
             .headers
             .get("idempotency-key")
             .map(|v| v.to_str().unwrap_or(""));
+        #[cfg(feature = "lifecycle")]
+        if let Some(route) = lifecycle::Route::parse(head.uri.path()) {
+            return route.serve(&hub, &actor, &roster, head.method.as_str(), key, &bytes);
+        }
         #[cfg(feature = "member")]
         if let Some(route) = member::Route::parse(head.uri.path()) {
             return route.serve(&hub, &actor, &roster, head.method.as_str(), key, &bytes);
@@ -1077,6 +1088,8 @@ pub(crate) mod tests {
             app_previews: Default::default(),
             #[cfg(feature = "member")]
             member_access: Default::default(),
+            #[cfg(feature = "lifecycle")]
+            lifecycle: Default::default(),
         }
     }
 

@@ -85,6 +85,8 @@ impl Session {
     }
 }
 struct Job {
+    #[cfg(feature = "lifecycle")]
+    lifecycle: Option<Arc<api::lifecycle::Dispatch>>,
     #[cfg(feature = "previews")]
     preview: Option<Arc<api::previews::Permit>>,
     #[cfg(feature = "member")]
@@ -112,6 +114,8 @@ impl Job {
             (false, _) => (false, 5, LINK_READ.as_secs(), 95),
         };
         let job = Self {
+            #[cfg(feature = "lifecycle")]
+            lifecycle: None,
             #[cfg(feature = "previews")]
             preview: None,
             #[cfg(feature = "member")]
@@ -131,6 +135,8 @@ impl Job {
 }
 
 struct Hub {
+    #[cfg(feature = "lifecycle")]
+    lifecycle: api::lifecycle::Registry,
     hosts: Vec<String>,
     sessions: Mutex<HashMap<String, Session>>,
     #[cfg(feature = "pg")]
@@ -157,6 +163,9 @@ fn missing(alias: &str) -> Value {
 fn agent_reply(sequence: u64, echo: u64, verb: &str, reply: Value) -> io::Result<Reply> {
     if echo != sequence {
         return Err(fail("bad response sequence"));
+    }
+    if reply.get("ok").is_some() && reply.get("error").is_some() {
+        return Err(fail("ambiguous worker response"));
     }
     if let Some(v) = reply.get("ok") {
         Ok(Ok(v.clone()))
@@ -210,6 +219,8 @@ impl Hub {
             app_previews: Default::default(),
             #[cfg(feature = "member")]
             member_access: api::member::Registry::load(&state)?,
+            #[cfg(feature = "lifecycle")]
+            lifecycle: api::lifecycle::Registry::load(&state)?,
             state,
             credentials: dir.into(),
             pins,
@@ -418,6 +429,12 @@ impl Hub {
                             let _ = job
                                 .reply
                                 .send(Err(json!({"error":"host busy; request not sent"})));
+                            continue;
+                        }
+                        #[cfg(feature = "lifecycle")]
+                        if let Some(action) = &job.lifecycle {
+                            let response = action.execute(self, alias, &job, &mut exchange)?;
+                            completed = Some((job.reply, response));
                             continue;
                         }
                         #[cfg(feature = "pg")]
@@ -645,6 +662,11 @@ mod tests {
 
     #[test]
     fn uncorrelated_or_forged_refusal_cannot_release_quota() {
+        for error in [json!("worker failed"), Value::Null] {
+            let mixed = json!({"ok":{"state":"deleted","disk_removed":true,"unit_removed":true},
+                "error":error});
+            assert!(agent_reply(1, 1, "delete", mixed).is_err());
+        }
         let refusal = json!({"error":"insufficient host capacity"});
         assert!(agent_reply(1, 2, "run", refusal).is_err());
         let forged = json!({"error":"unknown creation outcome","admission_refused":true});

@@ -6,6 +6,7 @@ publish = false
 repository = "https://github.com/bitop-cells/cells-controller"
 
 [features]
+lifecycle = ["pg", "cells-core/lifecycle"]
 insights = ["pg"]
 member = ["pg", "cells-core/member"]
 previews = ["pg", "tokio/io-util"]
