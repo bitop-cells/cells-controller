@@ -67,6 +67,7 @@ const OWNED: &str = "SELECT o.actor,a.id,a.name,a.host,p.request_id,
         floor(extract(epoch FROM p.started_at))::bigint FROM ownership o
     JOIN operations p ON p.request_id=o.request_id AND p.actor=o.actor
         AND p.verb IN ('create','run') AND p.state='ok'
+        AND p.network IS DISTINCT FROM 'container'
         AND p.cell_id=o.cell_id AND p.host=o.host
     JOIN assignments a ON a.id=o.cell_id AND a.host=o.host
     WHERE o.actor=ANY($1::text[]) AND o.released_at IS NULL AND o.cell_id IS NOT NULL

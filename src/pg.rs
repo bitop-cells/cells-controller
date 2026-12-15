@@ -1,8 +1,12 @@
 //! PostgreSQL storage for the single-writer service. Connections use
 //! verified server names and the dedicated CNPG CA. No URI in argv or logs.
+#[cfg(feature = "alerts")]
+pub mod alerts;
 #[cfg(feature = "budgets")]
 pub mod budgets;
 pub mod connections;
+#[cfg(feature = "containers")]
+pub mod containers;
 #[cfg(feature = "events")]
 pub mod events;
 #[cfg(feature = "handoff")]
@@ -14,6 +18,7 @@ pub mod lifecycle;
     feature = "previews",
     feature = "member",
     feature = "handoff",
+    feature = "renewal",
     feature = "schedules",
     feature = "secrets",
     feature = "snapshots",
@@ -33,6 +38,8 @@ pub mod project_network;
 pub mod projects;
 #[cfg(feature = "project-reader")]
 pub mod readers;
+#[cfg(feature = "renewal")]
+pub mod renewal;
 mod sandboxes;
 #[cfg(feature = "schedules")]
 pub mod schedules;
@@ -42,6 +49,8 @@ pub mod secrets;
 pub use sandboxes::history::History;
 #[cfg(feature = "snapshots")]
 pub mod snapshots;
+#[cfg(feature = "suspend")]
+pub mod suspend;
 pub mod tasks;
 #[cfg(feature = "terminal")]
 mod terminal;
@@ -180,6 +189,18 @@ impl Writer {
         }
         if !cfg!(feature = "schedules") || !api {
             refuse_active_schedule(&mut db)?;
+        }
+        if !cfg!(feature = "containers") || !api {
+            refuse_active_containers(&mut db)?;
+        }
+        if !cfg!(feature = "renewal") || !api {
+            refuse_active_renewal(&mut db)?;
+        }
+        if !cfg!(feature = "suspend") || !api {
+            refuse_active_suspend(&mut db)?;
+        }
+        if !cfg!(feature = "alerts") || !api {
+            refuse_active_alerts(&mut db)?;
         }
         let dir = dir.to_owned();
         Ok(Self(
@@ -354,6 +375,93 @@ fn refuse_active_budgets(db: &mut Client) -> io::Result<()> {
     Ok(())
 }
 
+fn refuse_active_containers(db: &mut Client) -> io::Result<()> {
+    if db
+        .query_one("SELECT to_regclass('container_cells') IS NOT NULL", &[])
+        .map_err(db_error)?
+        .get::<_, bool>(0)
+        && db
+            .query_opt(
+                "SELECT 1 FROM container_cells WHERE phase <> 'released' LIMIT 1",
+                &[],
+            )
+            .map_err(db_error)?
+            .is_some()
+    {
+        return Err(io::Error::other(
+            "drain container Cells before disabling containerd",
+        ));
+    }
+    Ok(())
+}
+
+fn refuse_active_renewal(db: &mut Client) -> io::Result<()> {
+    let installed: bool = db
+        .query_one("SELECT to_regclass('lease_renewals') IS NOT NULL", &[])
+        .map_err(db_error)?
+        .try_get(0)
+        .map_err(db_error)?;
+    if installed
+        && db
+            .query_opt(
+                "SELECT 1 FROM lease_renewals WHERE retired_at IS NULL LIMIT 1",
+                &[],
+            )
+            .map_err(db_error)?
+            .is_some()
+    {
+        return Err(io::Error::other(
+            "withdraw the enrolled lease renewal policy before disabling renewal support",
+        ));
+    }
+    Ok(())
+}
+
+fn refuse_active_suspend(db: &mut Client) -> io::Result<()> {
+    let installed: bool = db
+        .query_one("SELECT to_regclass('suspended_cells') IS NOT NULL", &[])
+        .map_err(db_error)?
+        .try_get(0)
+        .map_err(db_error)?;
+    if installed
+        && db
+            .query_opt(
+                "SELECT 1 FROM suspended_cells
+                 WHERE state IN ('suspending', 'suspended', 'waking')
+                 LIMIT 1",
+                &[],
+            )
+            .map_err(db_error)?
+            .is_some()
+    {
+        return Err(io::Error::other(
+            "wake or delete suspended cells before disabling suspend support",
+        ));
+    }
+    Ok(())
+}
+
+fn refuse_active_alerts(db: &mut Client) -> io::Result<()> {
+    let installed: bool = db
+        .query_one("SELECT to_regclass('operator_alerts') IS NOT NULL", &[])
+        .map_err(db_error)?
+        .get(0);
+    if installed
+        && db
+            .query_one(
+                "SELECT EXISTS(SELECT FROM operator_alerts WHERE state <> 'resolved')",
+                &[],
+            )
+            .map_err(db_error)?
+            .get::<_, bool>(0)
+    {
+        return Err(io::Error::other(
+            "resolve active alerts before disabling alert support",
+        ));
+    }
+    Ok(())
+}
+
 fn refuse_active_schedule(db: &mut Client) -> io::Result<()> {
     let installed: bool = db
         .query_one("SELECT to_regclass('runner_schedules') IS NOT NULL", &[])
@@ -423,6 +531,18 @@ fn initialize_schema(db: &mut Client) -> io::Result<()> {
         .map_err(db_error)?;
     #[cfg(feature = "budgets")]
     db.batch_execute(include_str!("pg/budgets.sql"))
+        .map_err(db_error)?;
+    #[cfg(feature = "containers")]
+    db.batch_execute(include_str!("pg/containers.sql"))
+        .map_err(db_error)?;
+    #[cfg(feature = "renewal")]
+    db.batch_execute(include_str!("pg/renewal.sql"))
+        .map_err(db_error)?;
+    #[cfg(feature = "suspend")]
+    db.batch_execute(include_str!("pg/suspend.sql"))
+        .map_err(db_error)?;
+    #[cfg(feature = "alerts")]
+    db.batch_execute(include_str!("pg/alerts.sql"))
         .map_err(db_error)?;
     Ok(())
 }
@@ -647,6 +767,27 @@ fn claim_with_cost(
     launch: Option<Launch<'_>>,
     cost: Result<cells_core::Resources, &'static str>,
 ) -> Result<(), Value> {
+    claim_bound(
+        db, token, actor, quota, verb, target, cid, launch, cost, None,
+    )
+}
+
+// Reserve an enrolled allocation in the same commit as the ordinary operation,
+// budget and ownership. Never hold a placement or ledger lock across worker I/O.
+type Attach<'a> = &'a dyn Fn(&mut postgres::Transaction<'_>) -> Result<(), Value>;
+#[allow(clippy::too_many_arguments)]
+fn claim_bound(
+    db: &mut Client,
+    token: &str,
+    actor: &str,
+    quota: u16,
+    verb: &str,
+    target: Option<&str>,
+    cid: Option<&str>,
+    launch: Option<Launch<'_>>,
+    cost: Result<cells_core::Resources, &'static str>,
+    attach: Option<Attach<'_>>,
+) -> Result<(), Value> {
     #[cfg(not(feature = "budgets"))]
     let _ = cost;
     let failure =
@@ -660,7 +801,12 @@ fn claim_with_cost(
     // An AFTER INSERT trigger takes this lock too late to order the
     // generated sequence against a concurrent member lifecycle intent.
     // Both paths must acquire it before assigning either sequence.
-    if matches!(verb, "start" | "stop" | "delete")
+    if attach.is_some() {
+        tx.query_one("SELECT pg_advisory_xact_lock(438496305001)", &[])
+            .map_err(failure)?;
+    }
+    if attach.is_some()
+        || matches!(verb, "start" | "stop" | "delete")
         || (cfg!(feature = "budgets") && matches!(verb, "run" | "create"))
     {
         tx.query_one("SELECT pg_advisory_xact_lock(438496305003)", &[])
@@ -703,6 +849,9 @@ fn claim_with_cost(
         .map_err(failure)?;
         #[cfg(feature = "budgets")]
         budget.reserve(&mut tx, token).map_err(failure)?;
+    }
+    if let Some(attach) = attach {
+        attach(&mut tx)?;
     }
     tx.commit().map_err(failure)
 }
@@ -1288,5 +1437,11 @@ mod tests {
         events::test_events(&writer, dir);
         #[cfg(feature = "schedules")]
         schedules::test_schedules(&writer, dir);
+        #[cfg(feature = "renewal")]
+        renewal::test_renewal(&writer, dir);
+        #[cfg(feature = "suspend")]
+        suspend::test_suspend(&writer, &mut ledger);
+        #[cfg(feature = "alerts")]
+        alerts::tests::test_alerts(&writer, &mut ledger);
     }
 }

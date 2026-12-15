@@ -85,6 +85,8 @@ impl Session {
     }
 }
 struct Job {
+    #[cfg(feature = "renewal")]
+    renewal: Option<Box<api::renewal::Dispatch>>,
     #[cfg(feature = "schedules")]
     schedule: Option<Box<api::schedules::Dispatch>>,
     #[cfg(feature = "handoff")]
@@ -120,6 +122,8 @@ impl Job {
             (false, _) => (false, 5, LINK_READ.as_secs(), 95),
         };
         let job = Self {
+            #[cfg(feature = "renewal")]
+            renewal: None,
             #[cfg(feature = "schedules")]
             schedule: None,
             #[cfg(feature = "handoff")]
@@ -159,6 +163,10 @@ impl Job {
 }
 
 struct Hub {
+    #[cfg(feature = "containers")]
+    container: std::sync::OnceLock<cells_controller::pg::containers::Enrollment>,
+    #[cfg(feature = "renewal")]
+    renewal: std::sync::OnceLock<api::renewal::Authority>,
     #[cfg(feature = "schedules")]
     schedule: std::sync::OnceLock<api::schedules::Authority>,
     #[cfg(feature = "secrets")]
@@ -266,6 +274,21 @@ impl Hub {
                 cfg!(feature = "project-reader"),
                 "project readers require a project-reader build with the private API",
             ),
+            (
+                "containers.json",
+                cfg!(feature = "containers"),
+                "container Cells require a containers build with the private API",
+            ),
+            (
+                "renewal.json",
+                cfg!(feature = "renewal"),
+                "lease renewal requires a renewal build with the private API",
+            ),
+            (
+                "alerts.json",
+                cfg!(feature = "alerts"),
+                "operator alerts require an alerts build with the private API",
+            ),
         ] {
             if !(enabled && api)
                 && !matches!(state.join(name).symlink_metadata(),Err(e) if e.kind()==io::ErrorKind::NotFound)
@@ -319,6 +342,10 @@ impl Hub {
             secret: api::secrets::load(&state)?,
             #[cfg(feature = "schedules")]
             schedule: Default::default(),
+            #[cfg(feature = "renewal")]
+            renewal: Default::default(),
+            #[cfg(feature = "containers")]
+            container: Default::default(),
             #[cfg(feature = "volumes")]
             volume: api::volumes::load(&state)?,
             state,
@@ -380,6 +407,19 @@ impl Hub {
     fn execute(&self, args: &[&str], pin: Option<&str>, principal: (&str, u16)) -> Reply {
         self.execute_bound(args, pin, principal, None)
     }
+    fn microvm_hosts(&self) -> Vec<String> {
+        #[cfg(feature = "containers")]
+        if let Some(e) = self.container.get() {
+            return self
+                .hosts
+                .iter()
+                .filter(|h| h.as_str() != e.host.as_str())
+                .cloned()
+                .collect();
+        }
+        self.hosts.clone()
+    }
+
     fn execute_bound(
         &self,
         args: &[&str],
@@ -387,9 +427,10 @@ impl Hub {
         _principal: (&str, u16),
         authorized_host: Option<&str>,
     ) -> Reply {
+        let vm_hosts = self.microvm_hosts();
         let router = Router {
             dir: &self.state,
-            hosts: &self.hosts,
+            hosts: &vm_hosts,
             send: &|alias, cmd| {
                 // An authorization target can narrow normal routing. Unlike
                 // an operator pin, it cannot substitute for a missing assignment.
@@ -417,7 +458,7 @@ impl Hub {
         };
         let local = || {
             let (forward, hosts) =
-                cells_controller::sites::select(args, &self.hosts, pin, self.sites.as_ref())
+                cells_controller::sites::select(args, &vm_hosts, pin, self.sites.as_ref())
                     .map_err(|e| json!({"error":e}))?;
             Router {
                 hosts: &hosts,
@@ -567,6 +608,12 @@ impl Hub {
                         #[cfg(feature = "schedules")]
                         if let Some(check) = &job.schedule {
                             let response = check.execute(self, alias, &job, &mut exchange)?;
+                            completed = Some((job.reply, response));
+                            continue;
+                        }
+                        #[cfg(feature = "renewal")]
+                        if let Some(renew) = &job.renewal {
+                            let response = renew.execute(self, alias, &job, &mut exchange)?;
                             completed = Some((job.reply, response));
                             continue;
                         }
@@ -777,6 +824,24 @@ mod tests {
         fs::write(dir.path().join("project-readers.json"), b"{}").unwrap();
         let error = Hub::load(dir.path(), dir.path().to_owned()).err().unwrap();
         assert!(error.to_string().contains("project readers require"));
+    }
+
+    #[cfg(not(feature = "renewal"))]
+    #[test]
+    fn renewal_policy_requires_an_explicit_build() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("renewal.json"), b"{}").unwrap();
+        let error = Hub::load(dir.path(), dir.path().to_owned()).err().unwrap();
+        assert!(error.to_string().contains("lease renewal requires"));
+    }
+
+    #[cfg(not(feature = "alerts"))]
+    #[test]
+    fn alert_policy_requires_an_explicit_build() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("alerts.json"), b"{}").unwrap();
+        let error = Hub::load(dir.path(), dir.path().to_owned()).err().unwrap();
+        assert!(error.to_string().contains("operator alerts require"));
     }
 
     #[cfg(feature = "pg")]

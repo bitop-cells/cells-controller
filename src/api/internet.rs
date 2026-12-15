@@ -354,8 +354,12 @@ mod tests {
             secret: None,
             #[cfg(feature = "schedules")]
             schedule: Default::default(),
+            #[cfg(feature = "renewal")]
+            renewal: Default::default(),
             #[cfg(feature = "volumes")]
             volume: None,
+            #[cfg(feature = "containers")]
+            container: Default::default(),
         };
         let name = "sandbox-0123456789ab";
         let (obj, spec) = request(json!({}));

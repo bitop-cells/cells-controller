@@ -36,6 +36,13 @@ pub(super) fn linked(roster: &Roster, runner: &str, owner: &str) -> bool {
         && roster.get(owner).is_some_and(Account::member)
 }
 
+#[cfg(any(
+    feature = "volumes",
+    feature = "snapshots",
+    feature = "secrets",
+    feature = "schedules",
+    feature = "handoff"
+))]
 pub(super) fn private_arm(hub: &Hub, host: &str) -> bool {
     hub.writer.is_some()
         && hub

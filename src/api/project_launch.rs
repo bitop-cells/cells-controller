@@ -386,8 +386,12 @@ mod tests {
             secret: None,
             #[cfg(feature = "schedules")]
             schedule: Default::default(),
+            #[cfg(feature = "renewal")]
+            renewal: Default::default(),
             #[cfg(feature = "volumes")]
             volume: None,
+            #[cfg(feature = "containers")]
+            container: Default::default(),
         };
         let (obj, spec) = request(json!({}));
         let decide = |a: &Account, admin, spec: &Launch| {

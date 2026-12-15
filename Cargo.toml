@@ -6,6 +6,10 @@ publish = false
 repository = "https://github.com/bitop-cells/cells-controller"
 
 [features]
+alerts = ["pg", "cells-core/alerts"]
+containers = ["pinned-roster", "terminal", "cells-core/containers"]
+renewal = ["pinned-roster", "cells-core/renewal"]
+suspend = ["pg", "cells-core/suspend"]
 pinned-roster = ["pg"]
 schedules = ["pinned-roster", "cells-core/schedules"]
 events = ["pinned-roster", "cells-core/events"]

@@ -1,8 +1,12 @@
 //! Private HTTPS adapter. Roles come from pinned certificates, never headers.
 //! No endpoint accepts arbitrary argv. Each connection serves a single request.
+#[cfg(feature = "alerts")]
+mod alerts;
 #[cfg(feature = "budgets")]
 mod budgets;
 mod connections;
+#[cfg(feature = "containers")]
+mod containers;
 #[cfg(feature = "events")]
 mod events;
 #[cfg(feature = "handoff")]
@@ -19,6 +23,7 @@ pub(crate) mod lifecycle;
     feature = "previews",
     feature = "member",
     feature = "handoff",
+    feature = "renewal",
     feature = "schedules",
     feature = "secrets",
     feature = "snapshots",
@@ -36,11 +41,14 @@ mod project_launch;
 mod projects;
 #[cfg(feature = "project-reader")]
 mod readers;
+#[cfg(feature = "renewal")]
+pub(crate) mod renewal;
 #[cfg(any(
     feature = "volumes",
     feature = "snapshots",
     feature = "secrets",
     feature = "schedules",
+    feature = "renewal",
     feature = "handoff"
 ))]
 mod reserved;
@@ -53,6 +61,8 @@ pub(crate) mod secrets;
 #[cfg(feature = "snapshots")]
 pub(crate) mod snapshots;
 mod streams;
+#[cfg(feature = "suspend")]
+mod suspend;
 mod tasks;
 #[cfg(feature = "terminal")]
 mod terminal;
@@ -503,16 +513,19 @@ fn assess(
         Ok((cap, fits)) if !fits || cap.used >= i64::from(cap.quota) => {
             Assessment::blocked(Constraint::QuotaExceeded)
         }
-        Ok(_) => placement(
-            &Router {
-                dir: &hub.state,
-                hosts: &hub.hosts,
-                // Inspections are advisory. Never queue a preview for a full lifecycle timeout.
-                send: &|alias, cmd| hub.dispatch(alias, cmd, true),
-                legacy: None,
-            },
-            &spec,
-        ),
+        Ok(_) => {
+            let vm_hosts = hub.microvm_hosts();
+            placement(
+                &Router {
+                    dir: &hub.state,
+                    hosts: &vm_hosts,
+                    // Inspections are advisory. Never queue a preview for a full lifecycle timeout.
+                    send: &|alias, cmd| hub.dispatch(alias, cmd, true),
+                    legacy: None,
+                },
+                &spec,
+            )
+        }
     };
     reply(200, json!(result))
 }
@@ -900,7 +913,19 @@ fn sandboxes(
         return failed();
     };
     match writer.sandboxes(actor) {
-        Ok(listing) => reply(200, listing),
+        #[allow(unused_mut)]
+        Ok(mut listing) => {
+            #[cfg(feature = "containers")]
+            {
+                let Ok(extra) = writer.container_sandboxes(actor) else {
+                    return failed();
+                };
+                if let Some(arr) = listing.get_mut("cells").and_then(Value::as_array_mut) {
+                    arr.extend(extra);
+                }
+            }
+            reply(200, listing)
+        }
         Err(_) => failed(),
     }
 }
@@ -1057,9 +1082,56 @@ where
             .headers
             .get("idempotency-key")
             .map(|v| v.to_str().unwrap_or(""));
+        #[cfg(feature = "containers")]
+        if head.method == "POST"
+            && head.uri.path() == "/v1/placements/preview"
+            && let Some(ans) = containers::preview(&hub, &actor, &account, key, &bytes, &obj)
+        {
+            return ans;
+        }
+        #[cfg(feature = "containers")]
+        if head.method == "POST"
+            && head.uri.path() == "/v1/cells"
+            && let Some(ans) = containers::launch(&hub, &actor, &account, key, &bytes, &obj)
+        {
+            return ans;
+        }
+        #[cfg(feature = "containers")]
+        if let Some(ans) = containers::cell_route(
+            &hub,
+            &actor,
+            &account,
+            head.method.as_str(),
+            head.uri.path(),
+            key,
+            &bytes,
+            &obj,
+        ) {
+            return ans;
+        }
+        #[cfg(feature = "alerts")]
+        if alerts::route(head.uri.path()) {
+            return alerts::serve(
+                &hub,
+                &actor,
+                &roster,
+                head.method.as_str(),
+                head.uri.path(),
+                key,
+                &bytes,
+            );
+        }
         #[cfg(feature = "schedules")]
         if schedules::route(head.uri.path()) {
             return schedules::serve(&hub, &actor, &roster, &head, &bytes, key);
+        }
+        #[cfg(feature = "renewal")]
+        if renewal::route(head.uri.path()) {
+            return renewal::serve(&hub, &actor, &roster, &head, &bytes, key);
+        }
+        #[cfg(feature = "suspend")]
+        if let Some(route) = suspend::Route::parse(head.uri.path()) {
+            return route.serve(&hub, &actor, &roster, &head, key, &bytes);
         }
         #[cfg(feature = "events")]
         if head.uri.path().starts_with(events::PREFIX) {
@@ -1159,6 +1231,16 @@ where
                 &obj,
             );
         }
+        #[cfg(feature = "containers")]
+        let mut obj = obj;
+        #[cfg(feature = "containers")]
+        if head.method == "POST"
+            && matches!(head.uri.path(), "/v1/placements/preview" | "/v1/cells")
+            && obj.get("isolation").and_then(Value::as_str) == Some("microvm")
+            && let Some(map) = obj.as_object_mut()
+        {
+            map.remove("isolation");
+        }
         route(
             &hub,
             &actor,
@@ -1196,6 +1278,10 @@ pub(super) fn start(listener: TcpListener, hub: Arc<Hub>) -> io::Result<()> {
     events::configure(&hub, &identities)?;
     #[cfg(feature = "schedules")]
     schedules::configure(&hub, &identities)?;
+    #[cfg(feature = "renewal")]
+    renewal::configure(&hub, &identities)?;
+    #[cfg(feature = "containers")]
+    containers::configure(&hub, &identities)?;
     let maintenance = Arc::downgrade(&hub);
     thread::spawn(move || {
         while let Some(hub) = maintenance.upgrade() {
@@ -1369,8 +1455,12 @@ pub(crate) mod tests {
             secret: None,
             #[cfg(feature = "schedules")]
             schedule: Default::default(),
+            #[cfg(feature = "renewal")]
+            renewal: Default::default(),
             #[cfg(feature = "volumes")]
             volume: None,
+            #[cfg(feature = "containers")]
+            container: Default::default(),
         }
     }
 

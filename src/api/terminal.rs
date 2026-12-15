@@ -36,7 +36,7 @@ const INPUT: usize = 4096;
 const OUTPUT: usize = 16 * 1024;
 
 #[derive(Deserialize)]
-struct Request {
+pub(super) struct Request {
     generation: u64,
     terminal_id: String,
     #[serde(flatten)]
@@ -72,7 +72,12 @@ pub(super) fn target(path: &str) -> Option<&str> {
 }
 
 impl Request {
-    fn parse(body: &[u8], key: &str) -> Option<Self> {
+    #[cfg(feature = "containers")]
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(super) fn parse(body: &[u8], key: &str) -> Option<Self> {
         let r: Self = serde_json::from_slice(body).ok()?;
         if !valid_hex(key)
             || !valid_hex(&r.terminal_id)
@@ -97,7 +102,7 @@ impl Request {
         valid.then_some(r)
     }
 
-    fn command(&self, actor: &str, owner: &str, id: &str) -> Vec<String> {
+    pub(super) fn command(&self, actor: &str, owner: &str, id: &str) -> Vec<String> {
         let reference = format!("{id}@{}", self.generation);
         // Keep the terminal namespace bound to the original member, not
         // just the service account. None of these fields come from argv.
@@ -131,7 +136,7 @@ impl Request {
     }
 
     // Decode untrusted worker data before marking the intent confirmed.
-    fn validated(&self, id: &str, v: Value) -> Option<Value> {
+    pub(super) fn validated(&self, id: &str, v: Value) -> Option<Value> {
         let len = v.as_object()?.len();
         let seq = v["sequence"].as_u64()?;
         if seq > MAX || v["id"] != id {

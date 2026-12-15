@@ -17,6 +17,8 @@ pub(super) fn digest(data: &[u8]) -> String {
 }
 
 #[cfg(any(
+    feature = "containers",
+    feature = "renewal",
     feature = "schedules",
     feature = "events",
     feature = "budgets",
@@ -28,6 +30,8 @@ pub(super) use files::policy_file;
 pub(super) use files::{MAX_BYTES, trusted};
 
 #[cfg(any(
+    feature = "containers",
+    feature = "renewal",
     feature = "schedules",
     feature = "events",
     feature = "budgets",
