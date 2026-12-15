@@ -85,6 +85,8 @@ impl Session {
     }
 }
 struct Job {
+    #[cfg(feature = "secrets")]
+    secret: Option<Box<api::secrets::Dispatch>>,
     #[cfg(feature = "lifecycle")]
     lifecycle: Option<Arc<api::lifecycle::Dispatch>>,
     #[cfg(feature = "previews")]
@@ -114,6 +116,8 @@ impl Job {
             (false, _) => (false, 5, LINK_READ.as_secs(), 95),
         };
         let job = Self {
+            #[cfg(feature = "secrets")]
+            secret: None,
             #[cfg(feature = "lifecycle")]
             lifecycle: None,
             #[cfg(feature = "previews")]
@@ -147,6 +151,8 @@ impl Job {
 }
 
 struct Hub {
+    #[cfg(feature = "secrets")]
+    secret: Option<api::secrets::Authority>,
     #[cfg(feature = "snapshots")]
     snapshot: Option<cells_core::snapshot::Policy>,
     #[cfg(feature = "volumes")]
@@ -216,6 +222,16 @@ fn agent_reply(sequence: u64, echo: u64, verb: &str, reply: Value) -> io::Result
 }
 impl Hub {
     fn load(dir: &Path, state: PathBuf) -> io::Result<Self> {
+        if !cfg!(feature = "secrets") || env::var_os("CELLS_API").is_none() {
+            match state.join("secret-check.json").symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                _ => {
+                    return Err(fail(
+                        "secret checks require a secrets build with the private API",
+                    ));
+                }
+            }
+        }
         // Never ignore an operator's budget file in a build or listener
         // configuration that cannot validate it against the private roster.
         if !cfg!(feature = "budgets") || env::var_os("CELLS_API").is_none() {
@@ -270,6 +286,8 @@ impl Hub {
             policy: api::policy::Authority::load(&state)?,
             #[cfg(feature = "snapshots")]
             snapshot: api::snapshots::load(&state)?,
+            #[cfg(feature = "secrets")]
+            secret: api::secrets::load(&state)?,
             #[cfg(feature = "volumes")]
             volume: api::volumes::load(&state)?,
             state,
@@ -494,6 +512,16 @@ impl Hub {
                                 || !self.app_previews.dispatch(self, alias, p)
                         });
                         let cancelled = cancelled || job.expired(Instant::now());
+                        let check = job.args.first().is_some_and(|v| v == "secret-check-v1");
+                        #[cfg(not(feature = "secrets"))]
+                        let cancelled = cancelled || check;
+                        #[cfg(feature = "secrets")]
+                        let cancelled = cancelled
+                            || check != job.secret.is_some()
+                            || job
+                                .secret
+                                .as_ref()
+                                .is_some_and(|d| !d.consume(self, alias, &job));
                         #[cfg(feature = "member")]
                         let cancelled = cancelled
                             || job

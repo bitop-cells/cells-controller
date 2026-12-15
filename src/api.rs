@@ -14,6 +14,7 @@ pub(crate) mod lifecycle;
     feature = "terminal",
     feature = "previews",
     feature = "member",
+    feature = "secrets",
     feature = "snapshots",
     feature = "volumes",
     feature = "lifecycle"
@@ -27,8 +28,10 @@ pub(crate) mod policy;
 pub(crate) mod previews;
 mod project_launch;
 mod projects;
-#[cfg(any(feature = "volumes", feature = "snapshots"))]
+#[cfg(any(feature = "volumes", feature = "snapshots", feature = "secrets"))]
 mod reserved;
+#[cfg(feature = "secrets")]
+pub(crate) mod secrets;
 #[cfg(feature = "snapshots")]
 pub(crate) mod snapshots;
 mod streams;
@@ -1022,6 +1025,10 @@ where
         {
             return template_preview(&hub, &actor, &account, key, &bytes);
         }
+        #[cfg(feature = "secrets")]
+        if let Some(route) = secrets::Route::parse(head.uri.path()) {
+            return route.serve(&hub, &actor, &roster, head.method.as_str(), key, &bytes);
+        }
         #[cfg(feature = "snapshots")]
         if let Some(route) = snapshots::Route::parse(head.uri.path()) {
             return route.serve(&hub, &actor, &roster, head.method.as_str(), key, &bytes);
@@ -1125,6 +1132,8 @@ pub(super) fn start(listener: TcpListener, hub: Arc<Hub>) -> io::Result<()> {
     hub.policy.validate(&accounts, hub.writer.as_ref())?;
     #[cfg(feature = "snapshots")]
     snapshots::validate(&hub, &accounts)?;
+    #[cfg(feature = "secrets")]
+    secrets::validate(&hub, &accounts)?;
     #[cfg(feature = "volumes")]
     volumes::validate(&hub, &accounts)?;
     #[cfg(feature = "budgets")]
@@ -1290,6 +1299,8 @@ pub(crate) mod tests {
             policy: Default::default(),
             #[cfg(feature = "snapshots")]
             snapshot: None,
+            #[cfg(feature = "secrets")]
+            secret: None,
             #[cfg(feature = "volumes")]
             volume: None,
         }

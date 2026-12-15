@@ -310,6 +310,27 @@ matching installation ID cannot prove a restored backup is current.
 See [the signed tests](https://github.com/bitop-cells/cells-web#verify-shared-team-budgets)
 for the two-runner race and snapshot launch checks.
 
+### One-use synthetic checks in a disposable installation
+
+The [signed guest test](https://github.com/bitop-cells/cells-web#verify-a-one-use-synthetic-check)
+builds the controller with `secrets`. It sets up an isolated PostgreSQL
+ledger and a private ARM64 worker dedicated to `verify-synthetic-v1`.
+Its `STATE_DIRECTORY/secret-check.json` is an owner-only regular file
+with mode `0600`. It names the workload, worker, service runner and
+linked member. The worker must have the same policy.
+
+Only the member certificate can approve or revoke. The runner's
+certificate can request a check and read its result. At the worker
+queue the controller compares the original launch and link, then
+commits consumption under the ledger lock before sending anything.
+A replacement link or restarted controller invalidates unused approvals.
+Spent attempts remain readable by the same runner and owner.
+
+For an uncertain result, preserve both IDs and use the
+[read-only lookup](https://github.com/bitop-cells/cells-docs/blob/main/API.md#one-use-synthetic-checks).
+Do not send the request again. The supervisor makes a test value locally.
+There is no field for a secret in this protocol.
+
 ### Runner quotas in the disposable stack
 
 The optional `policy` feature supports [administrator review](https://github.com/bitop-cells/cells-web/blob/main/PORTAL.md#runner-policy-in-the-disposable-stack)

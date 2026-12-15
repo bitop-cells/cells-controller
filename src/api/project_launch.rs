@@ -382,6 +382,8 @@ mod tests {
             policy: Default::default(),
             #[cfg(feature = "snapshots")]
             snapshot: None,
+            #[cfg(feature = "secrets")]
+            secret: None,
             #[cfg(feature = "volumes")]
             volume: None,
         };

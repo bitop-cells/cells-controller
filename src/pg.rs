@@ -9,6 +9,7 @@ pub mod lifecycle;
     feature = "terminal",
     feature = "previews",
     feature = "member",
+    feature = "secrets",
     feature = "snapshots",
     feature = "volumes",
     feature = "lifecycle"
@@ -25,6 +26,8 @@ pub mod policy;
 pub mod project_network;
 pub mod projects;
 mod sandboxes;
+#[cfg(feature = "secrets")]
+pub mod secrets;
 #[cfg(feature = "insights")]
 pub use sandboxes::history::History;
 #[cfg(feature = "snapshots")]
@@ -337,6 +340,9 @@ fn refuse_active_budgets(db: &mut Client) -> io::Result<()> {
 
 fn initialize_schema(db: &mut Client) -> io::Result<()> {
     db.batch_execute(include_str!("ledger.sql"))
+        .map_err(db_error)?;
+    #[cfg(feature = "secrets")]
+    db.batch_execute(include_str!("pg/secrets.sql"))
         .map_err(db_error)?;
     #[cfg(feature = "snapshots")]
     db.batch_execute(include_str!("pg/snapshots.sql"))
@@ -1195,6 +1201,8 @@ mod tests {
         policy::test_policies(&writer, &mut ledger, dir);
         #[cfg(feature = "volumes")]
         volumes::test_volumes(&writer);
+        #[cfg(feature = "secrets")]
+        secrets::test_secrets(&writer);
         #[cfg(feature = "snapshots")]
         snapshots::test_snapshots(&writer);
         #[cfg(feature = "budgets")]
