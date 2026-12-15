@@ -231,6 +231,11 @@ impl Hub {
         let api = env::var_os("CELLS_API").is_some();
         for (name, enabled, message) in [
             (
+                "runner-events.json",
+                cfg!(feature = "events"),
+                "runner events require an events build with the private API",
+            ),
+            (
                 "secret-check.json",
                 cfg!(feature = "secrets"),
                 "secret checks require a secrets build with the private API",
@@ -718,6 +723,15 @@ fn main() -> io::Result<()> {
 mod tests {
     use super::*;
     use cells_controller::rejection::no_allocation;
+
+    #[cfg(not(feature = "events"))]
+    #[test]
+    fn event_policy_requires_an_explicit_build() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("runner-events.json"), b"{}").unwrap();
+        let error = Hub::load(dir.path(), dir.path().to_owned()).err().unwrap();
+        assert!(error.to_string().contains("runner events require"));
+    }
 
     #[cfg(not(feature = "handoff"))]
     #[test]

@@ -3,6 +3,8 @@
 #[cfg(feature = "budgets")]
 pub mod budgets;
 pub mod connections;
+#[cfg(feature = "events")]
+pub mod events;
 #[cfg(feature = "handoff")]
 pub mod handoff;
 #[cfg(feature = "lifecycle")]
@@ -169,6 +171,9 @@ impl Writer {
         }
         if !cfg!(feature = "budgets") || !api {
             refuse_active_budgets(&mut db)?;
+        }
+        if !cfg!(feature = "events") || !api {
+            refuse_active_feeds(&mut db)?;
         }
         let dir = dir.to_owned();
         Ok(Self(
@@ -343,8 +348,32 @@ fn refuse_active_budgets(db: &mut Client) -> io::Result<()> {
     Ok(())
 }
 
+fn refuse_active_feeds(db: &mut Client) -> io::Result<()> {
+    let installed: bool = db
+        .query_one("SELECT to_regclass('runner_event_feeds') IS NOT NULL", &[])
+        .map_err(db_error)?
+        .get(0);
+    if installed
+        && db
+            .query_one(
+                "SELECT EXISTS(SELECT FROM runner_event_feeds WHERE retired_at IS NULL)",
+                &[],
+            )
+            .map_err(db_error)?
+            .get::<_, bool>(0)
+    {
+        return Err(io::Error::other(
+            "retire event feeds before disabling support",
+        ));
+    }
+    Ok(())
+}
+
 fn initialize_schema(db: &mut Client) -> io::Result<()> {
     db.batch_execute(include_str!("ledger.sql"))
+        .map_err(db_error)?;
+    #[cfg(feature = "events")]
+    db.batch_execute(include_str!("pg/events.sql"))
         .map_err(db_error)?;
     #[cfg(feature = "handoff")]
     db.batch_execute(include_str!("pg/handoff.sql"))
@@ -1224,5 +1253,7 @@ mod tests {
         budgets::test_races(&writer, dir);
         #[cfg(feature = "budgets")]
         budgets::test_budgets(&writer, dir);
+        #[cfg(feature = "events")]
+        events::test_events(&writer, dir);
     }
 }

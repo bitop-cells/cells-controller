@@ -310,6 +310,49 @@ matching installation ID cannot prove a restored backup is current.
 See [the signed tests](https://github.com/bitop-cells/cells-web#verify-shared-team-budgets)
 for the two-runner race and snapshot launch checks.
 
+### Enroll a runner in the disposable event lab
+
+Build with `--features events` and use the private API with a fresh
+PostgreSQL ledger. The feature is off by default. Keep this lab separate
+from running installations. Start the controller once without a feed
+policy to initialize the schema. Stop it and read the installation ID
+with `SELECT ledger_id FROM runner_event_ledger`.
+
+Choose a dedicated service runner with an explicit `compute_owner`
+link to a member and no task grants. Drain that runner's allocations,
+including pending reservations. Generate a fresh feed ID with
+`openssl rand -hex 16`. Write `runner-events.json` in the private
+controller state directory, owned by the controller with mode `0600`.
+Replace both sample IDs.
+
+```json
+{
+  "version": 1,
+  "ledger_id": "a123456789abcdef0123456789abcdef",
+  "feeds": [
+    {
+      "feed_id": "40e45eb64898411c88a12fca19ebaa59",
+      "runner": "dev-agent",
+      "owner": "alice"
+    }
+  ]
+}
+```
+
+Restart and give the feed ID to that runner. The controller accepts up to
+16 unique runners and binds each feed to its owner and both initial
+certificate pins. It records eligible operations from enrollment onward.
+An unchanged enrollment resumes after restart. Keep using fresh IDs for
+replacement ledgers or a different owner. A feed change grants no Cell
+access. Do not reassign runner names while they have outstanding work.
+
+To withdraw access, remove the entry and restart. Leave an explicit
+`"feeds": []` to retire all feeds before removing the policy or disabling
+the feature. Retired IDs cannot be enrolled again. Records remain on
+the disposable ledger. There is no retention sweep or automatic resume
+after database rollback. Preserve the audit history with the feed index.
+The private page endpoint is separate from fleet `/v1/events`.
+
 ### Transfer command access between two agents
 
 The optional `handoff` feature lets a member authorize a sender and a
